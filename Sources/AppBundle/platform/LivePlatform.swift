@@ -143,7 +143,7 @@ final class LivePlatform: Platform {
             case .parked(let raw):
                 let id = WindowId(raw: raw)
                 parkedFocus = (app.info.pid, id)
-                return FocusedWindow(app: app.info, windowId: id)
+                return FocusedWindow(app: app.info, windowId: id, isParked: true)
         }
     }
 

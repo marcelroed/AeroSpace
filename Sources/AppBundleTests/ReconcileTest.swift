@@ -850,6 +850,63 @@ struct ReconcileTest {
         expectEqual(describeTree("b"), "h_tiles(*3 5) floating(6)")
         expectEqual(describeTree("c"), "h_tiles(2)")
     }
+
+    /// `preLayout` reuses the native focus it read instead of reading `AXFocusedWindow` twice, and skips its early
+    /// `present` when focus didn't change (e.g. `didActivateApplicationNotification` arriving after a light session's switch)
+    @Test
+    func preLayoutHeavyRefreshReusesFocusReadAndSkipsRedundantPresent() async {
+        setUpTree("h_tiles(*1)", workspace: "a")
+        setUpTree("h_tiles(2)", workspace: "b")
+        fake.focused = 1
+        await heavyRefresh()
+
+        fake.resetCalls()
+        await Reconcile.heavy(.globalObserver("didActivate"), preLayout: true)
+        expectEqual(fake.calls(of: .focusedWindow).count, 1)
+        // Only P4's park of 2 ran (not preLayout's + P4's)
+        expectEqual(fake.calls(of: .park, 2).count, 1)
+
+        fake.focused = nil
+        fake.resetCalls()
+        await Reconcile.heavy(.globalObserver("didActivate"), preLayout: true)
+        expectEqual(fake.calls(of: .focusedWindow).count, 1) // A nil answer is also a complete read
+
+        // When focus actually changed (e.g. cmd-tab to workspace b), preLayout still presents early before listing
+        fake.focused = 2
+        fake.resetCalls()
+        await Reconcile.heavy(.globalObserver("didActivate"), preLayout: true)
+        expectEqual(fake.calls(of: .focusedWindow).count, 1)
+        expectEqual(fake.calls(of: .park, 1).count, 2) // preLayout + P4
+    }
+
+    @Test
+    func onlyStandaloneWorkspaceCommandsUseTheShortDeadline() {
+        for cmd in ["workspace b", "workspace-back-and-forth", "summon-workspace b"] {
+            expectEqual(parseCommand(cmd).cmdOrDie.focusReadPolicy.deadline(for: fake), .milliseconds(15), "\(cmd)")
+        }
+        for cmd in ["move-node-to-workspace b", "workspace b; close"] {
+            expectEqual(parseCommand(cmd).cmdOrDie.focusReadPolicy.deadline(for: fake), fake.focusReadDeadline, "\(cmd)")
+        }
+    }
+
+    @Test
+    func aWorkspaceSwitchAbandonsASlowFrontmostAppPromptly() async throws {
+        setUpTree("h_tiles(*1)", workspace: "a")
+        setUpTree("h_tiles(2)", workspace: "b")
+        fake.focused = 1
+        await heavyRefresh()
+        fake.beforeFocusRead = { () async throws(CancellationError) in
+            do { try await Task.sleep(for: .seconds(5)) } catch { throw CancellationError() }
+        }
+
+        let start = ContinuousClock.now
+        _ = try await world.sessions.light(.hotkeyBinding, .forceRun, focusRead: parseCommand("workspace b").cmdOrDie.focusReadPolicy) {
+            await runCmd("workspace b")
+        }
+        world.sessions.cancelHeavy()
+        expectEqual(focus.workspace.name, "b")
+        #expect(start.duration(to: .now) < .milliseconds(500))
+    }
 }
 
 private let appA = AppInfo(pid: 1, bundleId: "test.a", name: "A", execPath: nil, bundlePath: nil)

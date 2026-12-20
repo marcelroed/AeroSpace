@@ -2,12 +2,12 @@ import AppKit
 import Common
 
 /// The funnel for every session: each input that reads or changes the model enters through one of these methods.
-/// - Hotkeys, the CLI server, the menu and config auto-reload call ``light(_:_:isStartup:body:)``.
+/// - Hotkeys, the CLI server, the menu and config auto-reload call ``light(_:_:isStartup:focusRead:body:)``.
 /// - GlobalObserver calls ``onWorkspaceNotification(_:)``, ``onAppHidden()`` and ``onLeftMouseUp()``.
 /// - The AX observer callbacks call ``onAxEvent(_:)``, the focus-follows-mouse monitor calls ``onMouseMoved(to:)``.
 ///
 /// A light session runs a command-like body between two model refreshes, presents and schedules a heavy refresh
-/// (phases L1–L6, see ``light(_:_:isStartup:body:)``). A heavy refresh re-reads the windows of all apps from macOS (it
+/// (phases L1–L6, see ``light(_:_:isStartup:focusRead:body:)``). A heavy refresh re-reads the windows of all apps from macOS (it
 /// registers new windows and garbage collects closed ones), then presents (phases P0–P4, see ``Reconcile``). Focus
 /// follows mouse only moves the focus (``focusFollowsMouse(_:_:)``). What the phases don't show at a glance:
 /// - Tidying and the focus callbacks run as a pair, tidying first (``refreshModel_nonCancellable()``): in L2, after
@@ -28,8 +28,8 @@ import Common
 ///   newer event of the same kind.
 /// - AX read of a heavy refresh: an observe read of ``Platform`` (`AxApp.call`), abandonable. Preempted by the heavy
 ///   refresh's cancellation: it returns at once.
-/// - L1's focus read: an observe read too. While the frontmost app has the model's focus, a 1.5 s deadline preempts it,
-///   and the read is taken to be the model's focus (`Reconcile.focusedWindowInTime`).
+/// - L1's focus read: an observe read too. While the frontmost app has the model's focus, a deadline preempts it,
+///   and the read is taken to be the model's focus (`FocusReadPolicy`).
 /// - Listing of a heavy refresh: a deadline per app (``ListingDeadlines``). An app that misses it doesn't answer, and
 ///   isn't asked again until its listing returns. Preempted by the heavy refresh's cancellation before the deadline.
 /// - AX read of a command: a single read of ``Platform`` (`AxApp.run`), awaited. Nothing preempts it.
@@ -56,7 +56,7 @@ final class Sessions {
 
     /// Runs `body` as a light session, in six phases:
     /// - L1 begin: cancel the scheduled heavy refresh, take the snapshot of the monitors, take the focus from
-    ///   macOS (``Reconcile/syncFocus(isStartup:)``).
+    ///   macOS (``Reconcile/syncFocus(isStartup:policy:)``).
     /// - L2 refresh the model (``refreshModel_nonCancellable()``): the callbacks of L1's focus change run before
     ///   the body.
     /// - L3 the body. Shell refreshes the model after each command.
@@ -71,6 +71,7 @@ final class Sessions {
         _ event: RefreshSessionEvent,
         _: RunSessionGuard,
         isStartup: Bool = false,
+        focusRead: FocusReadPolicy = .standard,
         body: () async throws -> T,
     ) async throws -> T {
         let state = signposter.beginInterval(#function, "event: \(String(describing: event))")
@@ -78,7 +79,7 @@ final class Sessions {
         cancelHeavy() // L1. Give priority to the light session
         let wasEnabled = world.isEnabled
         updateMonitors() // While there are no screens, the commands fail with a message or work on the last monitors
-        try await Reconcile.syncFocus(isStartup: isStartup)
+        try await Reconcile.syncFocus(isStartup: isStartup, policy: focusRead)
         let focusBefore = focus.windowOrNil
 
         await refreshModel_nonCancellable() // L2
