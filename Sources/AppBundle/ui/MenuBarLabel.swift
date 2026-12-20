@@ -33,6 +33,14 @@ struct MenuBarLabel: View {
 
     var menuBarContent: some View {
         HStack(spacing: hStackSpacing) {
+            if style == nil && viewModel.lastConfigReloadFailed {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(finalColor)
+                    .frame(width: itemSize, height: itemSize)
+            }
             let style = style ?? viewModel.menuBarStyle
             switch style {
                 case .monospacedText: getText(for: .monospaced)

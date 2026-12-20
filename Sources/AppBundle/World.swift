@@ -99,6 +99,7 @@ final class World {
         isEnabled = fresh.isEnabled // The didSet resets the menu bar model's copy
         // `ui` and `sessions` stay. Their state that a test can leave behind:
         ui.messageModel.message = nil
+        ui.trayMenuModel.lastConfigReloadFailed = false
         sessions.cancelHeavy()
     }
 }

@@ -16,6 +16,7 @@ final class TrayMenuModel {
         didSet { axPermissionPoll?.cancel() } // Retry immediately when the user requests the prompt from the menu
     }
     @ObservationIgnored var axPermissionPoll: Task<Void, Never>? = nil
+    var lastConfigReloadFailed = false
     // Only the menu shows these, and nothing notifies us when they change. They are polled when a menu opens, not on
     // every refresh: the editor lookup asks LaunchServices (about 100 µs)
     var appearanceTheme: AppearanceTheme = .current
