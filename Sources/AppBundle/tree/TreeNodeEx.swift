@@ -23,9 +23,9 @@ extension TreeNode {
     /// nil for the minimized and popup windows: their containers are roots, like workspaces
     var nodeMonitor: MonitorInfo? { nodeWorkspace?.workspaceMonitor }
 
-    /// Follows the most recent children down to a window. nil if that path ends in a container without windows
+    /// Follows the most recent children down to a window, skipping empty subtrees
     var mostRecentWindowRecursive: Window? {
-        self as? Window ?? mostRecentChild?.mostRecentWindowRecursive
+        self as? Window ?? children.mostRecentWindow
     }
 
     var anyLeafWindowRecursive: Window? {
@@ -106,6 +106,19 @@ extension TreeNode {
                     .edgeWindow(snappedTo: direction)
             default: dieT("\(prettyDescription) isn't part of a tiling tree")
         }
+    }
+}
+
+extension Collection<TreeNode> {
+    /// Closing a dialog can leave an empty floating container at the front of the MRU order. Only sort the
+    /// remaining children if the most recent one has no windows
+    var mostRecentWindow: Window? {
+        guard let first = mostRecent else { return nil }
+        if let window = first.mostRecentWindowRecursive { return window }
+        for child in mostRecentFirst.dropFirst() {
+            if let window = child.mostRecentWindowRecursive { return window }
+        }
+        return nil
     }
 }
 

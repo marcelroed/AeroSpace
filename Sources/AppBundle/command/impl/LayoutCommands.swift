@@ -111,7 +111,10 @@ struct LayoutCommand: nonisolated Command {
             case .tiling:
                 guard case .floatingWindow(let window, let workspace) = subject else { return } // Already tiling
                 world.platform.rememberFloatingSize(window.windowId) // Before the layout's frame of the window
-                window.relayoutWindow(on: workspace, as: .window)
+                // Choose the slot while the focused float is still in the tree. Removing it first would look
+                // like closing a dialog and insert it after the previously focused tile.
+                let slot = workspace.newTilingWindowSlot()
+                window.move(to: slot.parent, at: slot.index)
             case .floating:
                 guard let window = target.windowOrNil else { throw CmdFail(noWindowIsFocused) }
                 let workspace = target.workspace

@@ -132,17 +132,17 @@ struct TreeNodeTest {
     @Test(arguments: [
         // The last tiling window: the most recent floating window, not the first one
         ("h_tiles(1) floating(2 3)", 1, 3),
-        // The only floating window: the first window in DFS order, not the most recent one
-        ("h_tiles(1 v_tiles(2 3)) floating(4)", 4, 1),
-        // The only window of a nested container: the same
-        ("h_tiles(1 v_tiles(2) 3)", 2, 1),
+        // A floating dialog closed over an accordion
+        ("h_accordion(1 3 2) floating(4)", 4, 3),
+        // The only window of a nested container
+        ("h_tiles(1 v_tiles(2) 3)", 2, 3),
     ] as [(String, WindowId, WindowId)])
     func toLiveFocusPastAnEmptyContainer(tree: String, closedWindowId: WindowId, focused: WindowId) {
         let workspace = setUpTree(tree, workspace: "a")
         testWindow(3).markAsMostRecentChild()
         testWindow(closedWindowId).markAsMostRecentChild()
         testWindow(closedWindowId).unbindFromParent()
-        expectEqual(workspace.mostRecentWindowRecursive, nil)
+        expectEqual(workspace.mostRecentWindowRecursive?.windowId, focused)
         expectEqual(workspace.toLiveFocus().windowOrNil?.windowId, focused)
     }
 
@@ -152,7 +152,7 @@ struct TreeNodeTest {
     @Test(arguments: [
         ("h_tiles(1 v_tiles(2 3) 4)", nil, false, "h_tiles(1 v_tiles(2 5 3) 4)"),
         // The only floating window (a dialog) closed. The empty floating container is the most recent child
-        ("h_tiles(1 v_tiles(2 3) 4) floating(6)", 6, true, "h_tiles(1 v_tiles(2 3) 4 5)"),
+        ("h_tiles(1 v_tiles(2 3) 4) floating(6)", 6, true, "h_tiles(1 v_tiles(2 5 3) 4)"),
         // The most recent window is floating
         ("h_tiles(1 v_tiles(2 3) 4) floating(6 7)", 6, true, "h_tiles(1 v_tiles(2 3) 4 5) floating(7)"),
         // RB-147: moving a hidden app's window into macos_hidden made it the most recent one (normalizeLayoutReason)
