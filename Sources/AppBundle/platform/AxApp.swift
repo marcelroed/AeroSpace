@@ -15,11 +15,17 @@ actor AxApp {
     nonisolated let pid: pid_t
     /// The latest-wins slot of each window's placement (0f1b849d). See ``postWindowWrite(_:_:)``
     nonisolated let generations: Mutex<WindowGenerations> = Mutex(WindowGenerations())
+    /// A cancelled caller can return while the app's thread is still inside an AX listing.
+    private nonisolated let listing = Mutex<ListingState>(.idle)
     private let executor: AxThreadExecutor
     /// Creating it makes no AX call
     let element: AXUIElement
     private var subscription: AxSubscription? = nil
     private var windows: [UInt32: AxWindow] = [:]
+
+    nonisolated func skipIfListing() -> Bool {
+        listing.withLock { $0.skipIfRunning() }
+    }
 
     nonisolated var unownedExecutor: UnownedSerialExecutor { unsafe executor.asUnownedSerialExecutor() }
 
@@ -127,9 +133,22 @@ actor AxApp {
     /// order (then the alive ones it didn't list). nil if the app didn't answer (the AX timeout of a hung app): then nothing
     /// changes. Commits nothing if the caller abandons it (the result is dropped then)
     func refreshWindows(isLockScreen: Bool, _ isAbandoned: () -> Bool) -> [UInt32]? {
+        listing.withLock { $0 = .running }
+        let known = windows
         let (error, elements) = element.getWithError(Ax.windowElementsAttr)
+        let rawElements = elements ?? []
+        defer {
+            // Retire the listing and consume any skipped request together, even if cancellation arrived
+            // during the last AX call. Compare with the windows from before this listing.
+            if listing.withLock({ $0.finish() }), error != .cannotComplete,
+               listingChanged(rawElements, since: known, isLockScreen: isLockScreen)
+            {
+                Task.startUnstructured { @MainActor in world.sessions.scheduleHeavy(.lateListing) }
+            }
+        }
         if error == .cannotComplete { return nil }
-        let listed: [WindowIdAndAxUiElement] = (elements ?? []).compactMap { ax in windowId(of: ax).map { ($0, ax) } }
+        if isAbandoned() { return [] }
+        let listed: [WindowIdAndAxUiElement] = rawElements.compactMap { ax in windowId(of: ax).map { ($0, ax) } }
         var alive = windows
         // Second line of defence against lock screen (964e5b11). See the first line of defence: closedWindowsCache
         // Second and third lines of defence are technically needed only to avoid potential flickering
@@ -156,9 +175,18 @@ actor AxApp {
             if isAbandoned() { return [] }
             if registerWindow(id, ax, in: &alive) && !order.contains(id) { order.append(id) }
         }
+        if isAbandoned() { return [] }
         windows = alive // The dropped windows (and their subscriptions) are released here, on this thread (9c5fa1aa)
         let listedIds = Set(order)
         return order + alive.keys.filter { !listedIds.contains($0) }.sorted()
+    }
+
+    /// Compare AX identities without asking the app again. A parked window can be alive but absent from AXWindows.
+    private func listingChanged(_ elements: [AXUIElement], since known: [UInt32: AxWindow], isLockScreen: Bool) -> Bool {
+        if elements.contains(where: { ax in !known.values.contains { $0.ax == ax } }) { return true }
+        return !isLockScreen && known.contains { id, window in
+            !elements.contains { $0 == window.ax } && MacosSpaces.shared?.isParked(id) != true
+        }
     }
 
     /// The app's focused window. An app that activates while its windows are all on the parking desktop (cmd-tab, a click
@@ -375,6 +403,22 @@ actor AxApp {
         let placement = PlacementState(lastFloatingSize: ax.get(Ax.sizeAttr))
         windows[windowId] = AxWindow(ax: ax, subscription: subscription, placement: placement)
         return true
+    }
+}
+
+/// Accessed under one lock. Either the caller joins the running listing's follow-up or it starts its own.
+nonisolated enum ListingState {
+    case idle, running, skipped
+
+    mutating func skipIfRunning() -> Bool {
+        if self == .idle { return false }
+        self = .skipped
+        return true
+    }
+
+    mutating func finish() -> Bool {
+        defer { self = .idle }
+        return self == .skipped
     }
 }
 

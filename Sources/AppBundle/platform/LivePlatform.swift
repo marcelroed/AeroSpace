@@ -71,11 +71,16 @@ final class LivePlatform: Platform {
                     refreshedPids.insert(pid)
                     scanOrder.append(pid)
                     group.addTask { @Sendable @MainActor [self] in
-                        let windowIds = try await listingDeadlines.list(pid, hasDeadline: !waitingForEveryApp) {
+                        let windowIds = try await listingDeadlines.list(
+                            pid,
+                            hasDeadline: !waitingForEveryApp,
+                            needsRefresh: { [self] ids in apps[pid]?.lastListedWindowIds != Set(ids) },
+                        ) {
                             [self] () async throws(CancellationError) -> [UInt32]? in
                             guard let app = try await register(nsApp, pid: pid, isBulkScan: true) else { return [] }
                             return try await aliveWindowIds(app, frontmostAppBundleId: frontmostAppBundleId)
                         }
+                        if let windowIds { apps[pid]?.lastListedWindowIds = Set(windowIds) }
                         return (pid, windowIds)
                     }
                 }
@@ -453,6 +458,8 @@ final class LivePlatform: Platform {
             return []
         }
         guard let ax = app.ax else { return [] }
+        // Don't pile another listing behind an abandoned in-flight AX call (e.g. an App-Napped app taking 1.5 s)
+        if ax.skipIfListing() { return nil }
         let isLockScreen = frontmostAppBundleId == lockScreenAppBundleId
         let alive = try await ax.call { @Sendable app, isAbandoned in app.refreshWindows(isLockScreen: isLockScreen, isAbandoned) }
         if let alive { app.windowsCount = alive.count }
@@ -618,6 +625,8 @@ private final class LiveApp {
     /// Main's mirror for the native focus fast path (#101), updated by each refresh
     var windowsCount = 0
     var lastNativeFocusedWindowId: WindowId? = nil
+    /// The window ids of the app's last accepted listing, so an unchanged late listing doesn't retrigger `.lateListing`
+    var lastListedWindowIds: Set<UInt32>? = nil
 
     init(_ nsApp: NSRunningApplication, _ ax: AxApp) {
         self.nsApp = nsApp

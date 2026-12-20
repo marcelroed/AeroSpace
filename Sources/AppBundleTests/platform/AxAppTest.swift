@@ -383,6 +383,18 @@ struct AxAppTest {
     }
 
     @Test
+    func aListingConsumesSkippedRefreshesExactlyOnce() {
+        var listing = ListingState.running
+        expectEqual(listing.skipIfRunning(), true)
+        expectEqual(listing.skipIfRunning(), true)
+        expectEqual(listing.finish(), true)
+        expectEqual(listing.skipIfRunning(), false) // A request arriving after completion runs its own listing
+        listing = .running
+        expectEqual(listing.finish(), false)
+        expectEqual(listing.skipIfRunning(), false)
+    }
+
+    @Test
     func axAppThreadsRunAtUserInteractiveQos() async {
         let app = AxApp(pid: 0, threadName: "AxAppQosTest")
         let qos = await app.run { _ in Thread.current.qualityOfService }
