@@ -8,7 +8,7 @@ open class TreeNode: Equatable {
     fileprivate(set) final weak var parent: TreeNode? = nil
     fileprivate var weight: CGFloat
     /// The most recent child of a node is the child with the highest stamp. See ``markAsMostRecentChild()``
-    fileprivate var mruStamp: UInt64 = 0
+    fileprivate(set) var mruStamp: UInt64 = 0
     /// The node's rect in the last layout as if the inner gaps were zero: the children's rects cover their container
     var lastAppliedLayoutVirtualRect: Rect? = nil
     /// The node's rect in the last layout, with the inner gaps: a window's frame
