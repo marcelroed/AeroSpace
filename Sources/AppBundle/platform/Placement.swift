@@ -122,6 +122,9 @@ nonisolated struct PlacementState {
     /// The target of the latest direct move, which may still be waiting for its batch.
     mutating func recordSpaceMove(to space: SpaceId) { self.space = space }
 
+    /// Updates ``lastFloatingSize`` after an out-of-band size read
+    mutating func recordFloatingSize(_ size: CGSize) { lastFloatingSize = size }
+
     /// A light session can trust the cached frame because its heavy refresh verifies it afterwards.
     func plan(for placement: Placement, trustsLastSeen: Bool, spaces: BatchSpaces) -> PlacementPlan {
         switch placement {

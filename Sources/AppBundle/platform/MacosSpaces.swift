@@ -35,12 +35,13 @@ nonisolated struct BatchSpaces: Sendable {
     static let none = BatchSpaces(shown: nil, parking: nil, onParkingSpace: [])
 }
 
-/// A window that was sent to a Space, see ``MacosSpaces/waitUntilMoved(_:until:)``
-nonisolated struct SpaceMove {
+/// A window that was sent to a Space, see ``SpaceMoveBatch/waitForArrival(_:spaceOf:)``
+nonisolated struct SpaceMove: Sendable {
     let windowId: UInt32
     let space: SpaceId
+    var parks = false
     /// false once a newer write of the window is posted or termination started: nobody waits for this move then
-    let isCurrent: () -> Bool
+    let isCurrent: @Sendable () -> Bool
 }
 
 /// The Space moves of a batch (``LivePlatform/apply(_:focus:trustsLastSeen:)``), which reach the window server together.
@@ -50,7 +51,7 @@ nonisolated struct SpaceMove {
 /// writes, with the parks after the native focus, made the switch flash: the new windows, the old ones again for ~20 ms,
 /// then the new ones. Moves sent together show at once: the old windows leave as the new ones come.
 ///
-/// Each job of the batch that may move a window asks for its moves (``move(_:to:parks:isCurrent:)``), then says it's
+/// Each job of the batch that may move a window asks for its moves (``move(_:)``), then says it's
 /// ready. The moves go once every such job is ready, or at the deadline: a slow or hung app holds the other apps' moves
 /// only that long. A move asked for after that goes at once
 nonisolated final class SpaceMoveBatch: Sendable {
@@ -61,18 +62,10 @@ nonisolated final class SpaceMoveBatch: Sendable {
         let parks: Bool
     }
 
-    private struct Request {
-        let windowId: UInt32
-        let space: SpaceId
-        let parks: Bool
-        let isCurrent: @Sendable () -> Bool
-        let afterSending: (@Sendable () -> Void)?
-    }
-
     private struct State {
         /// The jobs that haven't said ``ready()``
         var unready: Int
-        var requests: [Request] = []
+        var requests: [SpaceMove] = []
         var isSent = false
     }
 
@@ -98,26 +91,16 @@ nonisolated final class SpaceMoveBatch: Sendable {
         }
     }
 
-    /// Asks for the window's move, which goes with the batch's other moves, or at once if they went already. A move that
-    /// is no longer current then doesn't go. true: it waits for them, and `afterSending` runs once they went (e.g. a
-    /// job that doesn't wait for them ends its write there, which `isCurrent` reads)
-    func move(
-        _ windowId: UInt32,
-        to space: SpaceId,
-        parks: Bool,
-        isCurrent: @escaping @Sendable () -> Bool,
-        afterSending: (@Sendable () -> Void)? = nil,
-    ) -> Bool {
-        let request = Request(windowId: windowId, space: space, parks: parks, isCurrent: isCurrent, afterSending: afterSending)
+    /// Queue the move, or send it immediately if the batch has already gone.
+    func move(_ move: SpaceMove) {
         let isLate = state.withLock { state in
             if state.isSent { return true }
-            state.requests.append(request)
+            state.requests.append(move)
             return false
         }
-        if isLate {
-            perform(Operation(windowIds: [windowId], space: space, parks: parks))
+        if isLate && move.isCurrent() {
+            perform(Operation(windowIds: [move.windowId], space: move.space, parks: move.parks))
         }
-        return !isLate
     }
 
     /// The job asked for all of its moves. The last job's call sends the moves
@@ -136,10 +119,34 @@ nonisolated final class SpaceMoveBatch: Sendable {
         }
     }
 
+    /// Dispatch is asynchronous. Activating the app before its windows arrive can switch macOS to
+    /// the parking desktop. All focus routes wait for the same window server confirmation.
+    func waitForArrival(_ moves: [SpaceMove], spaceOf: (UInt32) -> SpaceId? = { MacosSpaces.shared?.space(of: $0) }) {
+        if moves.isEmpty { return }
+        waitUntilSent()
+        let pending = Self.waitUntilMoved(moves, until: .now() + onScreenWaitLimit, spaceOf: spaceOf)
+        if !pending.isEmpty { signposter.emitEvent("space wait timed out", "windows: \(pending.description)") }
+    }
+
+    /// Waits until the window server shows each moved window on its Space, or until `deadline`. A window that is gone, or
+    /// whose move isn't current, isn't waited for. The windows that it timed out for
+    @discardableResult
+    fileprivate static func waitUntilMoved(_ moves: [SpaceMove], until deadline: DispatchTime, spaceOf: (UInt32) -> SpaceId?) -> [UInt32] {
+        var pending = moves
+        while true {
+            pending.removeAll { move in
+                guard move.isCurrent(), let space = spaceOf(move.windowId) else { return true }
+                return space == move.space
+            }
+            if pending.isEmpty || DispatchTime.now() >= deadline { return pending.map(\.windowId) }
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+    }
+
     /// One operation per Space, in the order of the requests: the windows that come back first, then the parks. Sent back
     /// to back, the window server shows them in the same frame
     private func send(atTheDeadline: Bool = false) {
-        let sending: (requests: [Request], unready: Int)? = state.withLock { state in
+        let sending: (requests: [SpaceMove], unready: Int)? = state.withLock { state in
             if state.isSent { return nil }
             state.isSent = true
             defer { state.requests = [] }
@@ -161,9 +168,6 @@ nonisolated final class SpaceMoveBatch: Sendable {
         }
         for operation in operations {
             perform(operation)
-        }
-        for request in requests {
-            request.afterSending?()
         }
         sent.leave()
     }
@@ -312,7 +316,8 @@ nonisolated final class SpaceMoveBatch: Sendable {
         let parked = parkedWindows.withLock { Array($0) }
         guard !parked.isEmpty, let snapshot = snapshot(), let target = snapshot.shown ?? snapshot.desktops.first else { return }
         move(parked, to: target, parks: false)
-        waitUntilMoved(parked.map { SpaceMove(windowId: $0, space: target, isCurrent: { true }) }, until: .now() + timeout)
+        let moves = parked.map { SpaceMove(windowId: $0, space: target, isCurrent: { true }) }
+        SpaceMoveBatch.waitUntilMoved(moves, until: .now() + timeout, spaceOf: space(of:))
     }
 
     /// The window is on the parking desktop, where a park moved it: the window server still has it, so it's alive. AX
@@ -342,21 +347,6 @@ nonisolated final class SpaceMoveBatch: Sendable {
             if let front = windows(on: desktop).first(where: parked.contains) { return front }
         }
         return nil
-    }
-
-    /// Waits until the window server shows each moved window on its Space, or until `deadline`. A window that is gone, or
-    /// whose move isn't current, isn't waited for. The windows that it timed out for
-    @discardableResult
-    func waitUntilMoved(_ moves: [SpaceMove], until deadline: DispatchTime) -> [UInt32] {
-        var pending = moves
-        while true {
-            pending.removeAll { move in
-                guard move.isCurrent(), let space = space(of: move.windowId) else { return true }
-                return space == move.space
-            }
-            if pending.isEmpty || DispatchTime.now() >= deadline { return pending.map(\.windowId) }
-            Thread.sleep(forTimeInterval: 0.001)
-        }
     }
 
     private func spaceId(_ space: NSDictionary) -> SpaceId? {
