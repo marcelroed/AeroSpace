@@ -68,7 +68,8 @@ private func onHotkeyPressed(_ binding: HotkeyBinding) async throws {
     func currentBinding() -> HotkeyBinding? { config.modes[activeMode]?.bindings[binding.descriptionWithKeyCode] }
     broadcastEvent(.bindingTriggered(mode: activeMode, binding: (currentBinding() ?? binding).descriptionWithKeyNotation))
     // The config may reload at the light session's suspension points before the body
-    try await world.sessions.light(.hotkeyBinding, token) { () throws in
+    let policy = currentBinding()?.commands.focusReadPolicy ?? .standard
+    try await world.sessions.light(.hotkeyBinding, token, focusRead: policy) { () throws in
         _ = await currentBinding()?.commands.run(.defaultEnv, .emptyStdin)
     }
 }

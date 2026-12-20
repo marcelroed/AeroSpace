@@ -11,6 +11,10 @@ final class LivePlatform: Platform {
     private let registrationBackoffs = RegistrationBackoffs()
     private let listingDeadlines = ListingDeadlines(minDeadline: .milliseconds(250), maxDeadline: .seconds(1))
     nonisolated private let terminationMirror = TerminationMirror()
+    private let activations = Activations()
+    /// The frontmost app's window that ``focusedWindow()`` read on the parking desktop (``FocusedWindowRead/parked(_:)``).
+    /// The batch that brings it back gives it the native focus. nil once AX reports a focused window again
+    private var parkedFocus: (pid: pid_t, windowId: WindowId)? = nil
 
     // MARK: Snapshot reads
 
@@ -67,11 +71,16 @@ final class LivePlatform: Platform {
                     refreshedPids.insert(pid)
                     scanOrder.append(pid)
                     group.addTask { @Sendable @MainActor [self] in
-                        let windowIds = try await listingDeadlines.list(pid, hasDeadline: !waitingForEveryApp) {
+                        let windowIds = try await listingDeadlines.list(
+                            pid,
+                            hasDeadline: !waitingForEveryApp,
+                            needsRefresh: { [self] ids in apps[pid]?.lastListedWindowIds != Set(ids) },
+                        ) {
                             [self] () async throws(CancellationError) -> [UInt32]? in
                             guard let app = try await register(nsApp, pid: pid, isBulkScan: true) else { return [] }
                             return try await aliveWindowIds(app, frontmostAppBundleId: frontmostAppBundleId)
                         }
+                        if let windowIds { apps[pid]?.lastListedWindowIds = Set(windowIds) }
                         return (pid, windowIds)
                     }
                 }
@@ -121,15 +130,26 @@ final class LivePlatform: Platform {
     static let focusReadDeadline: Duration = .milliseconds(1500)
     var focusReadDeadline: Duration { Self.focusReadDeadline }
 
+    /// The frontmost app's window on the parking desktop if AX reports no focused window, see
+    /// ``AxApp/focusedWindow(isClickActivation:)``
     func focusedWindow() async throws(CancellationError) -> FocusedWindow? {
         guard let nsApp = NSWorkspace.shared.frontmostApplication,
               let app = try await register(nsApp),
-              let ax = app.ax,
-              let raw = try await ax.call({ app, _ in app.focusedWindowId() })
+              let ax = app.ax
         else { return nil }
-        let id = WindowId(raw: raw)
-        app.lastNativeFocusedWindowId = id
-        return FocusedWindow(app: app.info, windowId: id)
+        let isClickActivation = activations.isClickActivation(of: app.info.pid)
+        guard let read = try await ax.call({ app, _ in app.focusedWindow(isClickActivation: isClickActivation) }) else { return nil }
+        switch read {
+            case .window(let raw):
+                let id = WindowId(raw: raw)
+                app.lastNativeFocusedWindowId = id
+                parkedFocus = nil
+                return FocusedWindow(app: app.info, windowId: id)
+            case .parked(let raw):
+                let id = WindowId(raw: raw)
+                parkedFocus = (app.info.pid, id)
+                return FocusedWindow(app: app.info, windowId: id, isParked: true)
+        }
     }
 
     func classify(_ windows: [AppInfo: [WindowId]]) async throws(CancellationError) -> [WindowId: DetectedWindow] {
@@ -157,9 +177,25 @@ final class LivePlatform: Platform {
     }
 
     func nativeFacts(_ windows: [AppInfo: [WindowId]]) async throws(CancellationError) -> [WindowId: NativeFacts] {
-        try await observe(windows) { _ in
+        guard !windows.isEmpty else { return [:] }
+        // The desktop listing excludes minimized windows, and native fullscreen has its own Space.
+        let parked = batchSpaces().onParkingSpace
+        var result: [WindowId: NativeFacts] = [:]
+        var toRead: [AppInfo: [WindowId]] = [:]
+        for (app, ids) in windows {
+            for id in ids {
+                if parked.contains(id) {
+                    result[id] = NativeFacts(isFullscreen: false, isMinimized: false)
+                } else {
+                    toRead[app, default: []].append(id)
+                }
+            }
+        }
+        guard !toRead.isEmpty else { return result }
+        let read = try await observe(toRead) { _ in
             { @Sendable axApp, raws, isAbandoned in axApp.nativeFacts(raws, isAbandoned) }
         }
+        return result.merging(read) { _, new in new }
     }
 
     func debugInfos(_ windows: [AppInfo: [WindowId]]) async throws(CancellationError) -> [WindowId: WindowDebugInfo] {
@@ -227,32 +263,46 @@ final class LivePlatform: Platform {
     /// ~80 ms after the command instead of ~33 ms. Not after the on-screen wait either: the focus would wait for the app's
     /// lag (cmux: ~25 ms). Without a shown job of its app, the focus runs as ``focus(_:)``. If a hung app holds its shown
     /// job, see `NativeFocus.activateIfHung()`
+    ///
+    /// A placement with no AX work can skip the app queue while it has no pending writes. Its move joins
+    /// the same batch, and a standalone focus waits for the returning windows on a background queue.
+    /// With Space moves (``batchSpaces()``), the parks on the parking desktop come first, in a job of their own that
+    /// doesn't wait. Every Space move of the batch goes to the window server at once, see ``SpaceMoveBatch``: once each
+    /// shown job wrote its windows (still on the parking desktop) and each space parks job asked for its moves, at most
+    /// ``parkWaitLimit`` from the post. Then the shown jobs wait until the window server shows their windows on the active
+    /// desktop before the native focus. A batch without a native focus that brings back the window that ``focusedWindow()``
+    /// read on the parking desktop gives it one: its app is active, but focuses none of its windows
     func apply(_ batch: [Placement], focus: WindowId?, trustsLastSeen: Bool) {
-        var shown: [pid_t: (ax: AxApp, placements: [Placement])] = [:]
-        var parks: [pid_t: (ax: AxApp, placements: [Placement])] = [:]
+        let spaces = batch.isEmpty ? .none : batchSpaces()
+        var jobs = PlacementBatch(spaces: spaces, trustsLastSeen: trustsLastSeen)
         for placement in batch {
-            guard let app = liveApp(of: placement.windowId), let ax = app.ax else { continue }
-            if case .park = placement {
-                parks[app.info.pid, default: (ax, [])].placements.append(placement)
-            } else {
-                shown[app.info.pid, default: (ax, [])].placements.append(placement)
-            }
+            guard let ax = liveApp(of: placement.windowId)?.ax else { continue }
+            jobs.add(placement, for: ax)
         }
-        let nativeFocus = focus.flatMap(decideNativeFocus)
-        let focusRoute = nativeFocus.map { NativeFocusRoute(focusedApp: $0.app.info.pid, shownApps: shown.keys) }
-        let shownJobs = ShownJobs(deadline: .now() + parkWaitLimit)
-        for (pid, (ax, placements)) in shown {
-            let jobFocus = focusRoute == .shownJob(of: pid) ? nativeFocus?.run : nil
-            ax.postPlacements(placements, .shown(shownJobs, focus: jobFocus), trustsLastSeen: trustsLastSeen)
+        let nativeFocus = if let focus {
+            decideNativeFocus(focus)
+        } else {
+            parkedFocusToGive(spaces, batch).flatMap { decideNativeFocus($0, raises: true) }
         }
-        for (ax, placements) in parks.values {
-            ax.postPlacements(placements, .parks(waitingFor: shownJobs), trustsLastSeen: trustsLastSeen)
-        }
-        guard let nativeFocus, let focusRoute else { return }
-        switch focusRoute {
-            case .shownJob: nativeFocus.activateIfHung()
-            case .alone: nativeFocus.runAlone()
-        }
+        jobs.post(focus: nativeFocus)
+    }
+
+    /// Check the original batch so a direct Space move counts even when the app has no AX job.
+    private func parkedFocusToGive(_ spaces: BatchSpaces, _ batch: [Placement]) -> WindowId? {
+        guard let (pid, id) = parkedFocus, spaces.onParkingSpace.contains(id),
+              batch.contains(where: { $0.windowId == id && $0.parkTarget == nil }),
+              liveApp(of: id)?.info.pid == pid
+        else { return nil }
+        parkedFocus = nil
+        return frontmostAppPid == pid ? id : nil
+    }
+
+    /// The desktops of a batch (~0.25 ms). `.none` if SkyLight lacks a symbol, or with `Displays have separate Spaces` and
+    /// more than one display: no window moves, they park in the corner
+    private func batchSpaces() -> BatchSpaces {
+        guard let spaces = MacosSpaces.shared, let snapshot = spaces.snapshot() else { return .none }
+        let onParkingSpace = snapshot.parking.map { Set(spaces.windows(on: $0).map(WindowId.init(raw:))) } ?? []
+        return BatchSpaces(shown: snapshot.shown, parking: snapshot.parking, onParkingSpace: onParkingSpace)
     }
 
     /// A FIFO read: it sees the window before the session's placements
@@ -271,8 +321,9 @@ final class LivePlatform: Platform {
         decideNativeFocus(id)?.runAlone()
     }
 
-    /// Decides the window's native focus now. nil in `--read-only` mode, or once its app is gone
-    private func decideNativeFocus(_ id: WindowId) -> NativeFocus? {
+    /// Decides the window's native focus now. nil in `--read-only` mode, or once its app is gone. `raises`: never the fast
+    /// path, whose activation alone changes nothing for an app that is active already (``parkedFocus``)
+    private func decideNativeFocus(_ id: WindowId, raises: Bool = false) -> NativeFocus? {
         if serverArgs.isReadOnly { return nil }
         // Bump first: a focus posted earlier for another window must not run, even if this window's app is gone
         let generation = nativeFocusGeneration.wrappingAdd(1, ordering: .sequentiallyConsistent).newValue
@@ -280,11 +331,14 @@ final class LivePlatform: Platform {
         // Performance optimization. If possible avoid doing AX requests
         // (important for apps which are slow at responding even such basic AX requests. E.g. Godot)
         // Beware of the macOS bug: https://github.com/nikitabobko/AeroSpace/issues/101
-        let activatesOnly = (!NSScreen.screensHaveSeparateSpaces || world.monitors.all.count == 1) &&
+        let activatesOnly = !raises && (!NSScreen.screensHaveSeparateSpaces || world.monitors.all.count == 1) &&
             (app.lastNativeFocusedWindowId == id || app.windowsCount == 1)
         let raw = id.raw
         return NativeFocus(app: app, activatesOnly: activatesOnly, generation: generation) { @Sendable [nsApp = app.nsApp] axApp in
             guard takeNativeFocus(generation) else { return }
+            // The user activated another app since the parked focus was read (e.g. a second cmd-tab): it would take the
+            // activation back
+            if raises && !nsApp.isActive { return }
             if activatesOnly { nsApp.activateForNativeFocus() } else { axApp.focus(raw, nsApp) }
         }
     }
@@ -332,8 +386,11 @@ final class LivePlatform: Platform {
 
     // MARK: Termination
 
+    /// The AX restore first: on main, it waits for each app's pending jobs, so that no park moves a window to the parking
+    /// desktop after the windows came back
     nonisolated func restoreForTermination() {
         terminationMirror.restoreWindows()
+        MacosSpaces.shared?.bringBackParkedWindows(timeout: .milliseconds(300))
     }
 
     // MARK: The registry
@@ -389,6 +446,8 @@ final class LivePlatform: Platform {
             return []
         }
         guard let ax = app.ax else { return [] }
+        // Don't pile another listing behind an abandoned in-flight AX call (e.g. an App-Napped app taking 1.5 s)
+        if ax.skipIfListing() { return nil }
         let isLockScreen = frontmostAppBundleId == lockScreenAppBundleId
         let alive = try await ax.call { @Sendable app, isAbandoned in app.refreshWindows(isLockScreen: isLockScreen, isAbandoned) }
         if let alive { app.windowsCount = alive.count }
@@ -453,7 +512,7 @@ final class LivePlatform: Platform {
                 activationPolicy: activationPolicy.prettyDescription,
                 execUrl: execUrl,
                 bundleUrl: bundleUrl,
-                isDialog: window.isDialogHeuristic(classifier.appId, windowLevel),
+                isDialog: window.isDialogHeuristic(classifier.appId),
                 isWindow: window.isWindowHeuristic(axApp: axApp.element, classifier.appId, activationPolicy, windowLevel),
             )
         }
@@ -510,12 +569,19 @@ private struct NativeFocus {
     /// On the app's thread, in its shown job or posted alone
     let run: @Sendable (isolated AxApp) -> Void
 
-    /// Without a shown job of the app: the fast path activates it from main at once
-    func runAlone() {
-        if activatesOnly {
-            app.nsApp.activateForNativeFocus()
-        } else {
-            app.ax?.post(run)
+    /// Without a shown job, activate immediately or wait off main for the returning windows.
+    func runAlone(after moves: SpaceMoveBatch? = nil, returning: [SpaceMove] = []) {
+        let giveFocus = { @Sendable [nsApp = app.nsApp, ax = app.ax, activatesOnly, generation, run] in
+            if activatesOnly {
+                if takeNativeFocus(generation) { nsApp.activateForNativeFocus() }
+            } else {
+                ax?.post(run)
+            }
+        }
+        guard let moves, !returning.isEmpty else { return giveFocus() }
+        DispatchQueue.global(qos: .userInteractive).async {
+            moves.waitForArrival(returning)
+            giveFocus()
         }
     }
 
@@ -545,6 +611,99 @@ nonisolated private let parkWaitLimit: DispatchTimeInterval = .milliseconds(200)
 /// at ~790 ms instead of ~400 ms, and the desktop for ~570 ms instead of ~180 ms
 nonisolated private let hungAppActivationDelay: DispatchTimeInterval = .seconds(1)
 
+/// Keep the per-app AX queues separate from Space moves, which preserve the layout's order across apps.
+private struct PlacementBatch {
+    let spaces: BatchSpaces
+    let trustsLastSeen: Bool
+    private var apps: [pid_t: AppPlacements] = [:]
+    private var directMoves: [SpaceMove] = []
+
+    init(spaces: BatchSpaces, trustsLastSeen: Bool) {
+        self.spaces = spaces
+        self.trustsLastSeen = trustsLastSeen
+    }
+
+    mutating func add(_ placement: Placement, for ax: AxApp) {
+        let plan = ax.placements.plan(for: placement, trustsLastSeen: trustsLastSeen, spaces: spaces)
+        switch plan {
+            case .noop: return
+            case .moveToSpace(let target, let parks, let rememberSize):
+                let id = placement.windowId.raw
+                guard MacosSpaces.shared?.space(of: id) != nil else {
+                    // A window on every Space can only park in a corner.
+                    if var corner = placement.parkTarget {
+                        corner.onMacosSpace = false
+                        apps[ax.pid, default: AppPlacements(ax: ax)].corners.append(.park(placement.windowId, corner))
+                    }
+                    return
+                }
+                if let move = ax.placements.beginSpaceMove(id, to: target, parks: parks) {
+                    directMoves.append(move)
+                    if !parks { apps[ax.pid, default: AppPlacements(ax: ax)].broughtBack.append(move) }
+                    if rememberSize { ax.post { $0.rememberFloatingSize(id) } }
+                    return
+                }
+            case .accessibility: break
+        }
+        apps[ax.pid, default: AppPlacements(ax: ax)].enqueue(placement, spaces: spaces)
+    }
+
+    func post(focus: NativeFocus?) {
+        let shownJobs = ShownJobs(deadline: .now() + parkWaitLimit)
+        let shownApps = apps.values.filter { !$0.shown.isEmpty }
+        let route = focus.map { NativeFocusRoute(focusedApp: $0.app.info.pid, shownApps: shownApps.map { $0.ax.pid }) }
+        let moves = prepareMoves(shownCount: shownApps.count, deadline: shownJobs.deadline)
+        for app in shownApps {
+            let jobFocus = route == .shownJob(of: app.ax.pid) ? focus?.run : nil
+            let job = PlacementJob.shown(shownJobs, focus: jobFocus, moves: moves, extraBroughtBack: app.broughtBack)
+            app.ax.postPlacements(app.shown, job, trustsLastSeen: trustsLastSeen, spaces: spaces)
+        }
+        if !directMoves.isEmpty { moves?.ready() }
+        // Every shown job must enter the group before any corner park can wait on it.
+        for app in apps.values where !app.corners.isEmpty {
+            app.ax.postPlacements(app.corners, .parks(waitingFor: shownJobs), trustsLastSeen: trustsLastSeen, spaces: spaces)
+        }
+        guard let focus, let route else { return }
+        switch route {
+            case .shownJob: focus.activateIfHung()
+            case .alone: focus.runAlone(after: moves, returning: apps[focus.app.info.pid]?.broughtBack ?? [])
+        }
+    }
+
+    private func prepareMoves(shownCount: Int, deadline: DispatchTime) -> SpaceMoveBatch? {
+        guard spaces.shown != nil || spaces.parking != nil else { return nil }
+        let parkingApps = apps.values.filter { !$0.spaceParks.isEmpty }
+        let jobs = shownCount + parkingApps.count + (directMoves.isEmpty ? 0 : 1)
+        guard jobs > 0 else { return nil }
+        let moves = SpaceMoveBatch(jobs: jobs, deadline: deadline)
+        for move in directMoves { moves.move(move) }
+        for app in parkingApps {
+            app.ax.postPlacements(app.spaceParks, .spaceParks(moves), trustsLastSeen: trustsLastSeen, spaces: spaces)
+        }
+        return moves
+    }
+}
+
+private struct AppPlacements {
+    let ax: AxApp
+    var shown: [Placement] = []
+    var spaceParks: [Placement] = []
+    var corners: [Placement] = []
+    var broughtBack: [SpaceMove] = []
+
+    mutating func enqueue(_ placement: Placement, spaces: BatchSpaces) {
+        if let park = placement.parkTarget {
+            if park.onMacosSpace && spaces.parking != nil {
+                spaceParks.append(placement)
+            } else {
+                corners.append(placement)
+            }
+        } else {
+            shown.append(placement)
+        }
+    }
+}
+
 /// A registered app, main's side. Its AX state and calls live in ``AxApp``, on the app's own thread
 private final class LiveApp {
     let info: AppInfo
@@ -554,6 +713,8 @@ private final class LiveApp {
     /// Main's mirror for the native focus fast path (#101), updated by each refresh
     var windowsCount = 0
     var lastNativeFocusedWindowId: WindowId? = nil
+    /// The window ids of the app's last accepted listing, so an unchanged late listing doesn't retrigger `.lateListing`
+    var lastListedWindowIds: Set<UInt32>? = nil
 
     init(_ nsApp: NSRunningApplication, _ ax: AxApp) {
         self.nsApp = nsApp

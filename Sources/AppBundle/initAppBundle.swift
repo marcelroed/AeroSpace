@@ -6,6 +6,9 @@ import Synchronization
 /// Set first thing by ``initAppBundle()``. A test process never sets it
 private(set) var isAeroSpaceApp = false
 
+// periphery:ignore - keeps the activity token alive for the lifetime of AeroSpace
+private var latencyCriticalActivity: NSObjectProtocol? = nil
+
 /// An effect on the user's session that doesn't go through ``Platform`` (the live platform itself, the hotkeys, the panels,
 /// ...) checks this first: in a test, it dies instead of acting
 func checkIsAeroSpaceApp(_ effect: @autoclosure () -> String) {
@@ -15,10 +18,16 @@ func checkIsAeroSpaceApp(_ effect: @autoclosure () -> String) {
 /// Called from `AeroSpaceApp.init`, before SwiftUI builds the scenes. Returns the models that the scenes show
 public func initAppBundle() -> Ui {
     isAeroSpaceApp = true
+    // Prevent App Nap, timer coalescing and QoS throttling so workspace switches stay fast under heavy CPU load
+    latencyCriticalActivity = ProcessInfo.processInfo.beginActivity(
+        options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+        reason: "Low-latency window management",
+    )
     // First: `--help`, `--version` and bad args exit here, and the menu bar model (`world.ui`) reads `--config-path`
     let args = parseServerArgs(Array(CommandLine.arguments.dropFirst()))
     parsedServerArgs.withLock { $0 = args }
     installTerminationHandler(AppServerTerminationHandler(platform: world.platform))
+    restoreWindowsOnQuitEvents()
     Task.startUnstructured {
         await waitForAccessibilityPermission_nonCancellable()
         if isDebug {
@@ -32,6 +41,7 @@ public func initAppBundle() -> Ui {
 
         bootstrapConfig()
         _ = reloadConfig()
+        await bringBackWindowsOfLastRun() // Before the first listing: AX lists the windows of the active desktop only
         initWorkspaces() // After the config: it picks the workspaces
 
         startUnixSocketServer()
@@ -122,4 +132,16 @@ nonisolated private func parseServerArgs(_ args: [String]) -> ServerArgs {
         exit(EXIT_CODE_TWO, err: "\(path) doesn't exist")
     }
     return result
+}
+
+/// A quit Apple Event (`quit app "AeroSpace"`, a logout, a restart) terminates the app without the Quit button: the
+/// windows are restored as for the button. Otherwise they stay where AeroSpace hid them: on another desktop
+private func restoreWindowsOnQuitEvents() {
+    _ = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+        switch claimTermination() {
+            case .first: terminationHandler?.beforeTermination()
+            case .sameThread: break // The Quit button restored them already
+            case .otherThread: parkForever() // A die restores them, then ends the process
+        }
+    }
 }

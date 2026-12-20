@@ -169,9 +169,9 @@ struct AxAppTest {
         defer { gate.signal() }
         hung.post { _ in gate.wait() }
         let shownJobs = ShownJobs(deadline: .now() + .seconds(10))
-        hung.postPlacements([], .shown(shownJobs, focus: nil), trustsLastSeen: false)
+        hung.postPlacements([], .shown(shownJobs, focus: nil, moves: nil), trustsLastSeen: false, spaces: .none)
         let target = ParkTarget(corner: .bottomRightCorner, monitor: testMonitor, monitors: NonEmptyArray(testMonitor), isFloating: false, isZoom: false, followsParent: false)
-        parker.postPlacements([.park(1, target)], .parks(waitingFor: shownJobs), trustsLastSeen: false) // The parker has no window 1
+        parker.postPlacements([.park(1, target)], .parks(waitingFor: shownJobs), trustsLastSeen: false, spaces: .none) // The parker has no window 1
 
         let start: DispatchTime = .now()
         await parker.run { _ in } // After the parks job
@@ -194,7 +194,7 @@ struct AxAppTest {
             log.append("the slow app wrote")
         }
         let shownJobs = ShownJobs(deadline: .now() + .seconds(10))
-        slow.postPlacements([], .shown(shownJobs, focus: nil), trustsLastSeen: false)
+        slow.postPlacements([], .shown(shownJobs, focus: nil, moves: nil), trustsLastSeen: false, spaces: .none)
         parker.post { _ in
             shownJobs.wait()
             log.append("the parker writes")
@@ -208,7 +208,7 @@ struct AxAppTest {
         hung.post { _ in hungGate.wait() }
         let start: DispatchTime = .now()
         let shownJobsWithAHungApp = ShownJobs(deadline: start + .milliseconds(100))
-        hung.postPlacements([], .shown(shownJobsWithAHungApp, focus: nil), trustsLastSeen: false)
+        hung.postPlacements([], .shown(shownJobsWithAHungApp, focus: nil, moves: nil), trustsLastSeen: false, spaces: .none)
         await parker.run { _ in shownJobsWithAHungApp.wait() }
         let waited = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
         #expect(waited >= 100_000_000 && waited < 5_000_000_000, "waited \(waited) ns")
@@ -229,7 +229,7 @@ struct AxAppTest {
         focused.postPlacements([], .shown(shownJobs, focus: { @Sendable _ in
             Thread.sleep(forTimeInterval: 0.05)
             log.append("the focus on \(Thread.current.name ?? "")")
-        }), trustsLastSeen: false)
+        }, moves: nil), trustsLastSeen: false, spaces: .none)
         parker.post { _ in
             shownJobs.wait()
             log.append("the parks go")
@@ -237,6 +237,117 @@ struct AxAppTest {
 
         try await waitUntil { log.items.count == 3 }
         expectEqual(log.items, ["an earlier job", "the focus on Focused", "the parks go"])
+    }
+
+    /// A window that comes back to the active desktop shows in front, then behind the windows it replaces: the moves of a
+    /// switch go together, so that the old windows leave as the new ones come. The windows that come back go first
+    @Test
+    func theSpaceMovesOfABatchGoTogetherOnceEveryJobIsReady() {
+        let operations = Log<SpaceMoveBatch.Operation>()
+        let moves = SpaceMoveBatch(jobs: 2, deadline: .now() + .seconds(10)) { operations.append($0) }
+        let (shown, parking) = (SpaceId(raw: 1), SpaceId(raw: 2))
+
+        moves.move(SpaceMove(windowId: 10, space: parking, parks: true, isCurrent: { true }))
+        moves.ready()
+        expectEqual(operations.items, [])
+        moves.move(SpaceMove(windowId: 20, space: shown, parks: false, isCurrent: { true }))
+        moves.move(SpaceMove(windowId: 21, space: shown, parks: false, isCurrent: { false })) // A newer write of the window was posted
+        moves.move(SpaceMove(windowId: 22, space: shown, parks: false, isCurrent: { true }))
+        moves.ready()
+
+        expectEqual(operations.items, [
+            SpaceMoveBatch.Operation(windowIds: [20, 22], space: shown, parks: false),
+            SpaceMoveBatch.Operation(windowIds: [10], space: parking, parks: true),
+        ])
+        moves.waitUntilSent() // At once
+        moves.move(SpaceMove(windowId: 30, space: parking, parks: true, isCurrent: { true })) // Late: it goes at once
+        expectEqual(operations.items.last, SpaceMoveBatch.Operation(windowIds: [30], space: parking, parks: true))
+    }
+
+    /// Dispatch completes before the window server changes the window's desktop.
+    @Test
+    func aDirectMoveStaysCurrentUntilArrivalOrANewerWrite() throws {
+        let placements = WindowPlacements()
+        placements[10] = PlacementState(lastFloatingSize: nil)
+        let shown = SpaceId(raw: 1)
+        let parking = SpaceId(raw: 2)
+        let sent = Log<SpaceMoveBatch.Operation>()
+        let batch = SpaceMoveBatch(jobs: 1, deadline: .now() + .seconds(10)) { sent.append($0) }
+        let move = try #require(placements.beginSpaceMove(10, to: shown, parks: false))
+        batch.move(move)
+        batch.ready()
+        var polls = 0
+        batch.waitForArrival([move]) { _ in
+            polls += 1
+            return polls == 1 ? parking : shown
+        }
+        expectEqual(sent.items, [SpaceMoveBatch.Operation(windowIds: [10], space: shown, parks: false)])
+        expectEqual(polls, 2)
+
+        let next = try #require(placements.beginSpaceMove(10, to: parking, parks: true))
+        batch.waitForArrival([move]) { _ in
+            Issue.record("A superseded move should never poll the window server")
+            return shown
+        }
+        batch.move(move) // Late and stale
+        expectEqual(sent.items.count, 1)
+        placements.remove(10)
+        #expect(!next.isCurrent())
+    }
+
+    /// An AX job can return before the other jobs submit their moves. Its move can still be superseded.
+    @Test
+    func aQueuedParkCanBeSupersededAfterItsAxJobEnds() {
+        let placements = WindowPlacements()
+        placements[10] = PlacementState(lastFloatingSize: nil)
+        let sent = Log<SpaceMoveBatch.Operation>()
+        let batch = SpaceMoveBatch(jobs: 1, deadline: .now() + .seconds(10)) { sent.append($0) }
+        let generation = placements.beginAxWrite(10)
+        batch.move(SpaceMove(windowId: 10, space: SpaceId(raw: 2), parks: true) { placements.isCurrent(10, generation) })
+        placements.endAxWrite(10, generation)
+        #expect(placements.isCurrent(10, generation))
+        _ = placements.beginAxWrite(10)
+        batch.ready()
+        expectEqual(sent.items, [])
+    }
+
+    /// A hung app's shown job holds the other apps' moves until the deadline only
+    @Test
+    func theDeadlineSendsTheSpaceMovesOfTheReadyJobs() async throws {
+        let operations = Log<SpaceMoveBatch.Operation>()
+        let start: DispatchTime = .now()
+        let moves = SpaceMoveBatch(jobs: 2, deadline: start + .milliseconds(100)) { operations.append($0) }
+        moves.move(SpaceMove(windowId: 10, space: SpaceId(raw: 2), parks: true, isCurrent: { true }))
+        moves.ready() // The other job never is
+
+        moves.waitUntilSent()
+        let waited = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
+        #expect(waited >= 100_000_000 && waited < 5_000_000_000, "waited \(waited) ns")
+        expectEqual(operations.items, [SpaceMoveBatch.Operation(windowIds: [10], space: SpaceId(raw: 2), parks: true)])
+
+        // Without a waiter, the deadline sends them too
+        let unwaited = SpaceMoveBatch(jobs: 1, deadline: .now() + .milliseconds(50)) { operations.append($0) }
+        unwaited.move(SpaceMove(windowId: 11, space: SpaceId(raw: 2), parks: true, isCurrent: { true }))
+        try await waitUntil { operations.items.count == 2 }
+    }
+
+    /// A space parks job comes before its app's shown job, and doesn't wait for the shown jobs: else an app with windows
+    /// on both workspaces of a switch would hold the batch's moves until the deadline
+    @Test
+    func aSpaceParksJobDoesntWait() async {
+        let hung = AxApp(pid: 0, threadName: "Hung")
+        let parker = AxApp(pid: 0, threadName: "Parker")
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        hung.post { _ in gate.wait() }
+        let shownJobs = ShownJobs(deadline: .now() + .seconds(10))
+        let moves = SpaceMoveBatch(jobs: 2, deadline: .now() + .seconds(10)) { _ in }
+        hung.postPlacements([], .shown(shownJobs, focus: nil, moves: moves), trustsLastSeen: false, spaces: .none)
+        parker.postPlacements([], .spaceParks(moves), trustsLastSeen: false, spaces: .none)
+
+        let start: DispatchTime = .now()
+        await parker.run { _ in } // After the space parks job
+        #expect(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds < 5_000_000_000)
     }
 
     /// LivePlatform's routing of a batch's native focus. Without a shown job of its app, it must still run: focus follows
@@ -283,19 +394,55 @@ struct AxAppTest {
 
     @Test
     func aWindowWriteMakesTheEarlierWritesOfTheSameWindowStale() {
-        var generations = WindowGenerations()
-        let placementOf1 = generations.bump(1)
-        let placementOf2 = generations.bump(2)
-        let attributeOf1 = generations.bump(1)
+        let generations = WindowPlacements()
+        let placementOf1 = generations.beginAxWrite(1)
+        let placementOf2 = generations.beginAxWrite(2)
+        let attributeOf1 = generations.beginAxWrite(1)
         expectEqual(
-            [generations.isLatest(1, placementOf1), generations.isLatest(2, placementOf2), generations.isLatest(1, attributeOf1)],
+            [generations.isCurrent(1, placementOf1), generations.isCurrent(2, placementOf2), generations.isCurrent(1, attributeOf1)],
             [false, true, true],
         )
-        generations.finish(1, placementOf1) // A stale write's end keeps the newer write
-        #expect(generations.isLatest(1, attributeOf1))
-        generations.finish(1, attributeOf1) // The last write's end forgets the window
-        let newer = generations.bump(1)
-        expectEqual([generations.isLatest(1, attributeOf1), generations.isLatest(1, newer)], [false, true])
+        generations.endAxWrite(1, placementOf1) // A stale write's end keeps the newer write
+        #expect(generations.isCurrent(1, attributeOf1))
+        generations.endAxWrite(1, attributeOf1) // The last write's end forgets the window
+        let newer = generations.beginAxWrite(1)
+        expectEqual([generations.isCurrent(1, attributeOf1), generations.isCurrent(1, newer)], [false, true])
+    }
+
+    @Test
+    func directMovesRespectQueuedAxWrites() throws {
+        let placements = WindowPlacements()
+        placements[1] = PlacementState(lastFloatingSize: nil)
+        let space = SpaceId(raw: 2)
+        let fast = try #require(placements.beginSpaceMove(1, to: space, parks: true))
+        let ax1 = placements.beginAxWrite(1)
+        let ax2 = placements.beginAxWrite(1)
+        #expect(!fast.isCurrent())
+        placements.endAxWrite(1, ax1)
+        #expect(placements.beginSpaceMove(1, to: space, parks: true) == nil)
+        expectEqual(placements.plan(for: .leave(1), trustsLastSeen: true, spaces: .none), .accessibility)
+        placements.endAxWrite(1, ax2)
+        expectEqual(placements.plan(for: .leave(1), trustsLastSeen: true, spaces: .none), .noop)
+        #expect(placements.beginSpaceMove(1, to: space, parks: true) != nil)
+    }
+
+    @Test
+    func aListingConsumesSkippedRefreshesExactlyOnce() {
+        var listing = ListingState.running
+        expectEqual(listing.skipIfRunning(), true)
+        expectEqual(listing.skipIfRunning(), true)
+        expectEqual(listing.finish(), true)
+        expectEqual(listing.skipIfRunning(), false) // A request arriving after completion runs its own listing
+        listing = .running
+        expectEqual(listing.finish(), false)
+        expectEqual(listing.skipIfRunning(), false)
+    }
+
+    @Test
+    func axAppThreadsRunAtUserInteractiveQos() async {
+        let app = AxApp(pid: 0, threadName: "AxAppQosTest")
+        let qos = await app.run { _ in Thread.current.qualityOfService }
+        expectEqual(qos, .userInteractive)
     }
 
     @Test

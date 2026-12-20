@@ -1,6 +1,19 @@
 import AppKit
 import Common
 
+/// A heavy refresh always waits. Light sessions can use the model's focus if the same app is still in front.
+enum FocusReadPolicy {
+    case wait, standard, workspaceSwitch
+
+    func deadline(for platform: any Platform) -> Duration? {
+        switch self {
+            case .wait: nil
+            case .standard: platform.focusReadDeadline
+            case .workspaceSwitch: min(.milliseconds(15), platform.focusReadDeadline)
+        }
+    }
+}
+
 /// The phased reconcile: how a session brings the tree and macOS together. A heavy refresh runs five
 /// phases:
 /// - P0 begin (sync): skip while disabled or without screens; take the snapshot of the monitors.
@@ -26,13 +39,19 @@ enum Reconcile {
         // screens come back catches up
         if !world.isEnabled || !updateMonitors() { return }
         do {
+            // A window registered while the focus read is suspended must survive this refresh's GC.
+            let known = Set(world.windows.keys)
+            let focusBefore = focus.windowOrNil
+            let focused = try await readNativeFocus(.wait)
             if preLayout {
-                if let focused = try await readNativeFocus(), let window = Window.get(byId: focused.windowId) {
+                if let focused, let window = Window.get(byId: focused.windowId) {
                     syncFocusFromMacOs(window)
                 }
-                try present(nativeFocusBaseline: focus.windowOrNil, trustsLastSeen: true) // P4 follows
+                if focus.windowOrNil != focusBefore || focused?.isParked == true || !focus.workspace.isVisible {
+                    try present(nativeFocusBaseline: focus.windowOrNil, trustsLastSeen: true) // P4 follows
+                }
             }
-            guard let observation = try await observe(isStartup: isStartup) else { return } // P1
+            guard let observation = try await observe(isStartup: isStartup, known: known, focused: focused) else { return } // P1
             let committed = commit(observation, isStartup: isStartup) // P2
             // P3. A task that the refresh's cancellation doesn't reach
             let nativeFocusBaseline = await Task.immediate { @MainActor in await runCallbacks(committed, isStartup: isStartup) }.value
@@ -49,8 +68,8 @@ enum Reconcile {
 
     /// The light session's observe and commit: takes the native focus from macOS. A new focused window is registered (and
     /// recorded by debug-windows), its on-window-detected callbacks run (as in P3), then it takes the focus
-    static func syncFocus(isStartup: Bool) async throws(CancellationError) {
-        guard let focused = try await readNativeFocus(hasDeadline: true) else { return syncFocusFromMacOs(nil) }
+    static func syncFocus(isStartup: Bool, policy: FocusReadPolicy = .standard) async throws(CancellationError) {
+        guard let focused = try await readNativeFocus(policy) else { return syncFocusFromMacOs(nil) }
         if let window = Window.get(byId: focused.windowId) { return syncFocusFromMacOs(window) }
         // The read is stale once another session reads another native focus at a suspension point below, even one that
         // the model has already: the newest read wins
@@ -93,10 +112,8 @@ enum Reconcile {
 
     /// P1. Abandonable: every read throws once the refresh is cancelled, and a hung app's windows aren't read: its listing
     /// has a deadline, but at startup. nil if the screens disappeared meanwhile
-    static func observe(isStartup: Bool = false) async throws(CancellationError) -> Observation? {
+    private static func observe(isStartup: Bool, known: Set<WindowId>, focused: FocusedWindow?) async throws(CancellationError) -> Observation? {
         let platform = world.platform
-        let known = Set(world.windows.keys)
-        let focused = try await readNativeFocus()
         let apps = try await platform.listWindows(waitingForEveryApp: isStartup)
 
         var new: [(id: WindowId, app: AppInfo)] = []
@@ -140,26 +157,22 @@ enum Reconcile {
         )
     }
 
-    /// Every session reads the native focus through this: P3 and ``syncFocus(isStartup:)`` tell a stale read by it.
-    /// `hasDeadline`: the light session's read, see ``focusedWindowInTime()``
-    private static func readNativeFocus(hasDeadline: Bool = false) async throws(CancellationError) -> FocusedWindow? {
-        let focused = try await hasDeadline ? focusedWindowInTime() : world.platform.focusedWindow()
+    /// Record each read, including a timeout fallback, so callbacks can detect a newer focus.
+    private static func readNativeFocus(_ policy: FocusReadPolicy) async throws(CancellationError) -> FocusedWindow? {
+        let platform = world.platform
+        let focused: FocusedWindow? = if let deadline = policy.deadline(for: platform), let app = focus.windowOrNil?.app, platform.frontmostAppPid == app.pid {
+            try await focusedWindowInTime(deadline)
+        } else {
+            try await platform.focusedWindow()
+        }
         world.focusStore.lastReadNativeFocusedWindowId = focused?.windowId
         return focused
     }
 
-    /// While the frontmost app has the model's focus, the read waits at most ``Platform/focusReadDeadline``: a hung app
-    /// (e.g. a beachballing Xcode) doesn't hold a switch away from it. A late read is abandoned and taken to be the
-    /// model's focus at the deadline, as AeroSpace gave it: the next heavy refresh reads macOS's. While another app is frontmost, the
-    /// model's focus is stale (e.g. right after cmd-tab), and the read is awaited. The risk: an app that is slower than
-    /// the deadline right after its focus moved to another of its windows (e.g. after cmd-N or a click) gets the
-    /// command on the window that had the focus before
-    private static func focusedWindowInTime() async throws(CancellationError) -> FocusedWindow? {
+    /// A busy frontmost app may have switched windows (e.g. cmd-N). Only pure workspace switches can afford
+    /// a short deadline. The next heavy refresh checks the focus again.
+    private static func focusedWindowInTime(_ deadline: Duration) async throws(CancellationError) -> FocusedWindow? {
         let platform = world.platform
-        guard let app = focus.windowOrNil?.app, platform.frontmostAppPid == app.pid else {
-            return try await platform.focusedWindow()
-        }
-        let deadline = platform.focusReadDeadline
         let read = Task.immediate { @MainActor in try await platform.focusedWindow() } // A read that doesn't suspend wins
         let timer = Task.startUnstructured { try await Task.sleep(for: deadline); read.cancel() }
         defer { timer.cancel() }

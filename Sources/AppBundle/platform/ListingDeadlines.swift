@@ -44,10 +44,14 @@ final class ListingDeadlines {
     }
 
     /// The app's listing (`list`), nil if the app didn't answer. Without a deadline (the startup's refresh, which
-    /// registers the windows the startup's way) it's awaited. Cancelling the refresh before the deadline cancels it
+    /// registers the windows the startup's way) it's awaited. Cancelling the refresh before the deadline cancels it.
+    /// `needsRefresh`: checked when a late listing answers after its deadline; if false (e.g. an App-Napped app returned
+    /// the exact same window list AeroSpace already has), no `.lateListing` refresh is scheduled, preventing a perpetual
+    /// refresh storm under high CPU load
     func list<T: Sendable>(
         _ pid: pid_t,
         hasDeadline: Bool,
+        needsRefresh: @escaping (T) -> Bool = { _ in true },
         _ list: @escaping () async throws(CancellationError) -> T?,
     ) async throws(CancellationError) -> T? {
         try checkCancellation()
@@ -73,9 +77,11 @@ final class ListingDeadlines {
                     // refresh that was cancelled before the deadline didn't set it, a newer listing did
                     lateApps.remove(pid)
                     switch answer {
-                        case .some(.some):
-                            lateAnswerTimes[pid] = start.duration(to: .now)
-                            world.sessions.scheduleHeavy(.lateListing)
+                        case .some(.some(let value)):
+                            if needsRefresh(value) {
+                                lateAnswerTimes[pid] = start.duration(to: .now)
+                                world.sessions.scheduleHeavy(.lateListing)
+                            }
                         case .some(.none): answerTimes[pid] = nil
                         case .none: break
                     }

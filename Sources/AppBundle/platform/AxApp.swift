@@ -13,13 +13,18 @@ import Synchronization
 ///   thread. Nothing spins the run loop: an observer callback would enter the actor in the middle of a method.
 actor AxApp {
     nonisolated let pid: pid_t
-    /// The latest-wins slot of each window's placement (0f1b849d). See ``postWindowWrite(_:_:)``
-    nonisolated let generations: Mutex<WindowGenerations> = Mutex(WindowGenerations())
+    nonisolated let placements = WindowPlacements()
+    /// A cancelled caller can return while the app's thread is still inside an AX listing.
+    private nonisolated let listing = Mutex<ListingState>(.idle)
     private let executor: AxThreadExecutor
     /// Creating it makes no AX call
     let element: AXUIElement
     private var subscription: AxSubscription? = nil
     private var windows: [UInt32: AxWindow] = [:]
+
+    nonisolated func skipIfListing() -> Bool {
+        listing.withLock { $0.skipIfRunning() }
+    }
 
     nonisolated var unownedExecutor: UnownedSerialExecutor { unsafe executor.asUnownedSerialExecutor() }
 
@@ -93,22 +98,22 @@ actor AxApp {
     /// ``restoreFloatingSize(_:)``. It makes the window's pending placements stale (latest wins, 0f1b849d): such a write
     /// cancels a pending placement, never the reverse
     nonisolated func postWindowWrite(_ windowId: UInt32, _ body: @escaping @Sendable (isolated AxApp) -> Void) {
-        let generation = generations.withLock { $0.bump(windowId) }
+        let generation = placements.beginAxWrite(windowId)
         post { app in
             body(app)
-            app.generations.withLock { $0.finish(windowId, generation) }
+            app.placements.endAxWrite(windowId, generation)
         }
     }
 
     /// Posts one job for the app's placements of a batch, in the batch's order. Each placement is its window's latest
     /// write until a newer write of the window is posted (as ``postWindowWrite(_:_:)``), and it stops, also between its AX
     /// calls, once it's stale or termination starts. The batch's jobs wait for each other, see ``ShownJobs``
-    nonisolated func postPlacements(_ placements: [Placement], _ job: PlacementJob, trustsLastSeen: Bool) {
-        let generations: [UInt64] = self.generations.withLock { generations in placements.map { generations.bump($0.windowId.raw) } }
-        if case .shown(let shownJobs, _) = job {
+    nonisolated func postPlacements(_ placements: [Placement], _ job: PlacementJob, trustsLastSeen: Bool, spaces: BatchSpaces) {
+        let generations = placements.map { self.placements.beginAxWrite($0.windowId.raw) }
+        if case .shown(let shownJobs, _, _, _) = job {
             shownJobs.posted()
         }
-        post { app in app.place(placements, generations, job, trustsLastSeen: trustsLastSeen) }
+        post { app in app.place(placements, generations, job, trustsLastSeen: trustsLastSeen, spaces: spaces) }
     }
 
     // MARK: Isolated: AX calls
@@ -127,19 +132,34 @@ actor AxApp {
     /// order (then the alive ones it didn't list). nil if the app didn't answer (the AX timeout of a hung app): then nothing
     /// changes. Commits nothing if the caller abandons it (the result is dropped then)
     func refreshWindows(isLockScreen: Bool, _ isAbandoned: () -> Bool) -> [UInt32]? {
+        listing.withLock { $0 = .running }
+        let known = windows
         let (error, elements) = element.getWithError(Ax.windowElementsAttr)
+        let rawElements = elements ?? []
+        defer {
+            // Retire the listing and consume any skipped request together, even if cancellation arrived
+            // during the last AX call. Compare with the windows from before this listing.
+            if listing.withLock({ $0.finish() }), error != .cannotComplete,
+               listingChanged(rawElements, since: known, isLockScreen: isLockScreen)
+            {
+                Task.startUnstructured { @MainActor in world.sessions.scheduleHeavy(.lateListing) }
+            }
+        }
         if error == .cannotComplete { return nil }
-        let listed: [WindowIdAndAxUiElement] = (elements ?? []).compactMap { ax in windowId(of: ax).map { ($0, ax) } }
+        if isAbandoned() { return [] }
+        let listed: [WindowIdAndAxUiElement] = rawElements.compactMap { ax in windowId(of: ax).map { ($0, ax) } }
         var alive = windows
         // Second line of defence against lock screen (964e5b11). See the first line of defence: closedWindowsCache
         // Second and third lines of defence are technically needed only to avoid potential flickering
         if !isLockScreen {
             var isBusy = false
+            // A window that a park moved to the parking desktop isn't listed: the window server tells that it's alive
+            let spaces = MacosSpaces.shared
             for (id, window) in alive {
                 if isAbandoned() { return [] }
                 // Liveness via _AXUIElementGetWindow, not the unreliable kAXUIElementDestroyedNotification (405dec8b).
                 // A listed (CFEqual) element is alive: the app has just listed it
-                if isBusy || listed.contains(where: { $0.ax == window.ax }) { continue }
+                if isBusy || listed.contains(where: { $0.ax == window.ax }) || spaces?.isParked(id) == true { continue }
                 let (error, windowId) = window.ax.containingWindowIdWithError()
                 // A timeout is no evidence that the window is gone, and the next call would wait as long
                 if error == .cannotComplete {
@@ -150,18 +170,62 @@ actor AxApp {
             }
         }
         var order: [UInt32] = []
+        var newPlacements: [UInt32: PlacementState] = [:]
         for (id, ax) in listed {
             if isAbandoned() { return [] }
-            if registerWindow(id, ax, in: &alive) && !order.contains(id) { order.append(id) }
+            if alive[id] == nil {
+                guard let (window, state) = registerWindow(ax) else { continue }
+                alive[id] = window
+                newPlacements[id] = state
+            }
+            if !order.contains(id) { order.append(id) }
         }
+        if isAbandoned() { return [] }
         windows = alive // The dropped windows (and their subscriptions) are released here, on this thread (9c5fa1aa)
+        for id in known.keys where alive[id] == nil { placements.remove(id) }
+        for (id, state) in newPlacements { placements[id] = state }
         let listedIds = Set(order)
         return order + alive.keys.filter { !listedIds.contains($0) }.sorted()
     }
 
-    func focusedWindowId() -> UInt32? {
-        guard let focused = element.get(Ax.focusedWindowElementAttr), let windowId = windowId(of: focused) else { return nil }
-        return registerWindow(windowId, focused, in: &windows) ? windowId : nil
+    /// Compare AX identities without asking the app again. A parked window can be alive but absent from AXWindows.
+    private func listingChanged(_ elements: [AXUIElement], since known: [UInt32: AxWindow], isLockScreen: Bool) -> Bool {
+        if elements.contains(where: { ax in !known.values.contains { $0.ax == ax } }) { return true }
+        return !isLockScreen && known.contains { id, window in
+            !elements.contains { $0 == window.ax } && MacosSpaces.shared?.isParked(id) != true
+        }
+    }
+
+    /// The app's focused window. An app that activates while its windows are all on the parking desktop (cmd-tab, a click
+    /// on its Dock icon) focuses none of them: AX reports no focused window, and Finder reports its desktop. Its focused
+    /// window is then its front window there, as if they had parked in a corner: the window that it focused last. But
+    /// Finder's desktop is its focus after a click on it (`isClickActivation`). It may also focus one of them as it
+    /// activates (e.g. System Settings, the sheet in front of its window), until macOS takes the focus away from a window
+    /// on another desktop: that window is `.parked` too. A `.parked` focus is the window that a sheet belongs to, not the
+    /// sheet. nil after an AX timeout: it tells nothing
+    func focusedWindow(isClickActivation: Bool) -> FocusedWindowRead? {
+        let (error, focused) = element.getWithError(Ax.focusedWindowElementAttr)
+        if let focused, let windowId = windowId(of: focused) {
+            if windows[windowId] == nil {
+                guard let (window, state) = registerWindow(focused) else { return nil }
+                windows[windowId] = window
+                placements[windowId] = state
+            }
+            let isAway = MacosSpaces.shared?.isAway(windowId, amongParked: windows.keys) == true
+            return isAway ? .parked(topLevelWindow(windowId)) : .window(windowId)
+        }
+        if error == .cannotComplete || focused != nil && isClickActivation { return nil }
+        return MacosSpaces.shared?.frontParkedWindow(among: windows.keys).map { .parked(topLevelWindow($0)) }
+    }
+
+    /// The app's window that a window belongs to through its window server parents (a sheet's window), or the window
+    private func topLevelWindow(_ windowId: UInt32) -> UInt32 {
+        var windowId = windowId
+        for _ in 0 ..< 8 { // The bound guards against a cycle
+            guard let parent = windowServerParents([windowId])[windowId], windows[parent] != nil else { break }
+            windowId = parent
+        }
+        return windowId
     }
 
     /// The id of a window element that the app listed or focused. A registered window's element is CFEqual to it (pid and
@@ -175,7 +239,7 @@ actor AxApp {
     func rect(_ windowId: UInt32) -> Rect? {
         guard let ax = windows[windowId]?.ax else { return nil }
         let rect = axRect(ax)
-        windows[windowId]?.placement.recordRead(rect)
+        placements.recordRead(windowId, rect)
         return rect
     }
 
@@ -220,66 +284,74 @@ actor AxApp {
         return .facts(NativeFacts(isFullscreen: isFullscreen, isMinimized: !isFullscreen && isMinimized))
     }
 
-    /// Runs a job of ``postPlacements(_:_:trustsLastSeen:)``, in the order that
+    /// Runs a job of ``postPlacements(_:_:trustsLastSeen:spaces:)``, in the order that
     /// ``LivePlatform/apply(_:focus:trustsLastSeen:)`` states. A shown job turns the animations back on only after it lets
     /// the parks go: the parks don't wait for that, and a move that the app makes late is still a jump
-    private func place(_ placements: [Placement], _ generations: [UInt64], _ job: PlacementJob, trustsLastSeen: Bool) {
+    private func place(_ placements: [Placement], _ generations: [UInt64], _ job: PlacementJob, trustsLastSeen: Bool, spaces: BatchSpaces) {
         let beforeFirstWrite: (() -> Void)? = if case .parks(let shownJobs) = job { shownJobs.wait } else { nil }
+        let moves: SpaceMoveBatch? = switch job {
+            case .shown(_, _, let moves, _): moves
+            case .spaceParks(let moves): moves
+            case .parks: nil // After the shown jobs: the batch's moves went
+        }
         let animations = AnimationsOff(element, beforeFirstWrite: beforeFirstWrite)
         var unparkedTiles: [UnparkedTile] = []
+        var broughtBack: [SpaceMove] = []
         for (placement, generation) in zip(placements, generations) {
             let windowId = placement.windowId.raw
-            guard let registered = windows[windowId] else { continue }
-            let isCurrent = { @Sendable [self] in
-                self.generations.withLock { $0.isLatest(windowId, generation) } && !isTerminatingNow()
-            }
-            let window = AxPlacementWindow(ax: registered.ax, animations: animations, isCurrentNow: isCurrent)
+            guard let registered = windows[windowId], var state = self.placements[windowId] else { continue }
+            let isCurrent = { @Sendable [self] in self.placements.isCurrent(windowId, generation) }
+            let window = AxPlacementWindow(
+                windowId: windowId, ax: registered.ax, animations: animations, moves: moves, isCurrentNow: isCurrent,
+            )
             // A tile whose park wrote its corner's x. That x, not a window server call: one here would delay the write
             // (p99 4 ms, up to 36 ms during a switch)
-            let cornerX: CGFloat? = if case .frame = placement { registered.placement.cornerX } else { nil }
-            windows[windowId]?.placement.apply(placement, to: window, trustsLastSeen: trustsLastSeen)
+            let cornerX: CGFloat? = if case .frame = placement { state.cornerX } else { nil }
+            state.apply(placement, to: window, trustsLastSeen: trustsLastSeen, spaces: spaces)
+            self.placements[windowId] = state
             if let cornerX, window.didWritePosition {
                 unparkedTiles.append(UnparkedTile(windowId: windowId, cornerX: cornerX, isCurrent: isCurrent))
             }
+            if let space = window.didMoveBackTo {
+                broughtBack.append(SpaceMove(windowId: windowId, space: space, isCurrent: isCurrent))
+            }
         }
-        if case .shown(let shownJobs, let focus) = job {
+        moves?.ready()
+        if case .shown(let shownJobs, let focus, _, let extraBroughtBack) = job {
+            moves?.waitForArrival(broughtBack + extraBroughtBack)
             focus?(self)
             waitUntilOnScreen(unparkedTiles, until: min(.now() + onScreenWaitLimit, shownJobs.deadline))
             shownJobs.ended()
         }
         animations.restore()
-        // Only now: the wait drops a tile once its write isn't the latest
-        self.generations.withLock { windowGenerations in
-            for (placement, generation) in zip(placements, generations) {
-                windowGenerations.finish(placement.windowId.raw, generation)
-            }
+        for (placement, generation) in zip(placements, generations) {
+            self.placements.endAxWrite(placement.windowId.raw, generation)
         }
     }
 
-    /// `layout tiling` and `enable on`, see ``PlacementState/rememberFloatingSize(of:)``
+    /// `layout tiling`, `enable on`, and fast space parks of floating windows: the size of the window now is its floating size
     func rememberFloatingSize(_ windowId: UInt32) {
-        guard let ax = windows[windowId]?.ax else { return }
-        // It only reads: the animations stay on
-        let window = AxPlacementWindow(ax: ax, animations: AnimationsOff(element)) { @Sendable in !isTerminatingNow() }
-        windows[windowId]?.placement.rememberFloatingSize(of: window)
+        guard let ax = windows[windowId]?.ax, !isTerminatingNow(), let size = axRect(ax)?.size else { return }
+        placements.recordFloatingSize(windowId, size)
     }
 
     /// `layout floating`, see ``PlacementState/restoreFloatingSize(to:)``
     func restoreFloatingSize(_ windowId: UInt32) {
-        guard let ax = windows[windowId]?.ax else { return }
+        guard let ax = windows[windowId]?.ax, let state = placements[windowId] else { return }
         let animations = AnimationsOff(element)
         defer { animations.restore() }
-        let window = AxPlacementWindow(ax: ax, animations: animations) { @Sendable in !isTerminatingNow() }
-        windows[windowId]?.placement.restoreFloatingSize(to: window)
+        let window = AxPlacementWindow(windowId: windowId, ax: ax, animations: animations) { @Sendable in !isTerminatingNow() }
+        state.restoreFloatingSize(to: window)
     }
 
     /// Termination: moves the window to the frame that `monitors` computes from its current rect and last floating size
     func restore(_ windowId: UInt32, _ monitors: TerminationMonitors) {
         guard let registered = windows[windowId] else { return }
+        let lastFloatingSize = placements[windowId]?.lastFloatingSize
         let animations = AnimationsOff(element)
         defer { animations.restore() }
-        let window = AxPlacementWindow(ax: registered.ax, animations: animations) { @Sendable in true }
-        let frame = monitors.restoreFrame(windowRect: window.rect(), registered.placement.lastFloatingSize)
+        let window = AxPlacementWindow(windowId: windowId, ax: registered.ax, animations: animations) { @Sendable in true }
+        let frame = monitors.restoreFrame(windowRect: window.rect(), lastFloatingSize)
         window.setFrame(topLeft: frame.topLeft, size: frame.size)
     }
 
@@ -297,17 +369,16 @@ actor AxApp {
         guard let closeButton = windows[windowId]?.ax.get(Ax.closeButtonAttr) else { return }
         if closeButton.cast.perform(kAXPressAction) {
             windows[windowId] = nil
+            placements.remove(windowId)
         }
     }
 
-    /// Registers a new window: observes it. false if it isn't registered (#1001, or a failed subscription)
-    @discardableResult
-    private func registerWindow(_ windowId: UInt32, _ ax: AXUIElement, in windows: inout [UInt32: AxWindow]) -> Bool {
-        if windows[windowId] != nil { return true }
+    /// Stage the subscription and initial placement together until the caller commits its listing.
+    private func registerWindow(_ ax: AXUIElement) -> (AxWindow, PlacementState)? {
         // Delay new window detection if mouse is down
         // It helps with apps that allow dragging their tabs out to create new windows
         // https://github.com/nikitabobko/AeroSpace/issues/1001
-        if isLeftMouseButtonDown { return false }
+        if isLeftMouseButtonDown { return nil }
         let notifications: [String] = [
             kAXUIElementDestroyedNotification,
             kAXWindowDeminiaturizedNotification,
@@ -315,11 +386,24 @@ actor AxApp {
             kAXMovedNotification,
             kAXResizedNotification,
         ]
-        guard let subscription = AxSubscription.subscribe(ax, notifications, self) else { return false }
-        // The size that `layout floating` and termination restore until the window is floating
-        let placement = PlacementState(lastFloatingSize: ax.get(Ax.sizeAttr))
-        windows[windowId] = AxWindow(ax: ax, subscription: subscription, placement: placement)
+        guard let subscription = AxSubscription.subscribe(ax, notifications, self) else { return nil }
+        return (AxWindow(ax: ax, subscription: subscription), PlacementState(lastFloatingSize: ax.get(Ax.sizeAttr)))
+    }
+}
+
+/// Accessed under one lock. Either the caller joins the running listing's follow-up or it starts its own.
+nonisolated enum ListingState {
+    case idle, running, skipped
+
+    mutating func skipIfRunning() -> Bool {
+        if self == .idle { return false }
+        self = .skipped
         return true
+    }
+
+    mutating func finish() -> Bool {
+        defer { self = .idle }
+        return self == .skipped
     }
 }
 
@@ -327,38 +411,106 @@ nonisolated private struct AxWindow {
     let ax: AXUIElement
     // periphery:ignore
     let subscription: AxSubscription // Keeps the window observed
-    var placement: PlacementState
 }
 
-/// The latest-wins slot of each window (0f1b849d). A write bumps its window's generation; it's still the latest while
-/// no newer write of that window was posted. An entry lives only while a write of its window is queued or running, so
-/// dead windows leave nothing behind (f9c7a90a). The counter is per app and never reused, so a new entry can't match
-/// an old generation
-nonisolated struct WindowGenerations {
-    private var latest: [UInt32: UInt64] = [:]
-    private var counter: UInt64 = 0
-
-    mutating func bump(_ windowId: UInt32) -> UInt64 {
-        counter += 1
-        latest[windowId] = counter
-        return counter
+/// One slot per registered window. AX writes run FIFO, so once the newest one ends, all earlier
+/// writes have also ended. A Space move stays current after dispatch until a newer write or removal.
+/// No AX or window server calls run under this lock.
+nonisolated final class WindowPlacements: Sendable {
+    private struct Entry {
+        var placement: PlacementState?
+        var generation: UInt64 = 0
+        var axPending = false
     }
 
-    func isLatest(_ windowId: UInt32, _ generation: UInt64) -> Bool { latest[windowId] == generation }
+    private struct State {
+        var windows: [UInt32: Entry] = [:]
+        var counter: UInt64 = 0
 
-    /// The write is done: forget the window unless a newer write is pending
-    mutating func finish(_ windowId: UInt32, _ generation: UInt64) {
-        if isLatest(windowId, generation) {
-            latest[windowId] = nil
+        mutating func begin(_ id: UInt32, axPending: Bool) -> UInt64 {
+            counter += 1
+            windows[id, default: Entry()].generation = counter
+            windows[id]?.axPending = axPending
+            return counter
         }
     }
+
+    private let state = Mutex(State())
+
+    subscript(id: UInt32) -> PlacementState? {
+        get { state.withLock { $0.windows[id]?.placement } }
+        set { state.withLock { $0.windows[id, default: Entry()].placement = newValue } }
+    }
+
+    func remove(_ id: UInt32) {
+        state.withLock { $0.windows[id] = nil }
+    }
+
+    func recordRead(_ id: UInt32, _ rect: Rect?) {
+        state.withLock { $0.windows[id]?.placement?.recordRead(rect) }
+    }
+
+    func recordFloatingSize(_ id: UInt32, _ size: CGSize) {
+        state.withLock { $0.windows[id]?.placement?.recordFloatingSize(size) }
+    }
+
+    func beginAxWrite(_ id: UInt32) -> UInt64 {
+        state.withLock { $0.begin(id, axPending: true) }
+    }
+
+    func endAxWrite(_ id: UInt32, _ generation: UInt64) {
+        state.withLock { state in
+            guard state.windows[id]?.generation == generation else { return }
+            if state.windows[id]?.placement == nil {
+                state.windows[id] = nil
+            } else {
+                state.windows[id]?.axPending = false
+            }
+        }
+    }
+
+    func isCurrent(_ id: UInt32, _ generation: UInt64) -> Bool {
+        state.withLock { $0.windows[id]?.generation == generation } && !isTerminatingNow()
+    }
+
+    func plan(for placement: Placement, trustsLastSeen: Bool, spaces: BatchSpaces) -> PlacementPlan {
+        let entry = state.withLock { $0.windows[placement.windowId.raw] }
+        guard let entry, !entry.axPending, let placementState = entry.placement else { return .accessibility }
+        return placementState.plan(for: placement, trustsLastSeen: trustsLastSeen, spaces: spaces)
+    }
+
+    /// Recheck eligibility after the window server lookup. Main is the sole poster of writes.
+    func beginSpaceMove(_ id: UInt32, to space: SpaceId, parks: Bool) -> SpaceMove? {
+        let generation: UInt64? = state.withLock { state in
+            guard let entry = state.windows[id], entry.placement != nil, !entry.axPending else { return nil }
+            state.windows[id]?.placement?.recordSpaceMove(to: space)
+            return state.begin(id, axPending: false)
+        }
+        guard let generation else { return nil }
+        return SpaceMove(windowId: id, space: space, parks: parks) { [weak self] in self?.isCurrent(id, generation) == true }
+    }
+}
+
+/// The frontmost app's focused window, see ``AxApp/focusedWindow(isClickActivation:)``
+nonisolated enum FocusedWindowRead: Sendable {
+    /// The window that AX reports
+    case window(UInt32)
+    /// AX reports none: the app's front window on the parking desktop. It gets the native focus once it's back, see
+    /// ``LivePlatform/apply(_:focus:trustsLastSeen:)``
+    case parked(UInt32)
 }
 
 /// An app's job of a batch (``LivePlatform/apply(_:focus:trustsLastSeen:)``)
 nonisolated enum PlacementJob: Sendable {
-    /// The shown workspaces' placements, and the native focus of the app's window if the job carries it
-    case shown(ShownJobs, focus: (@Sendable (isolated AxApp) -> Void)?)
-    /// The parks, which wait for the shown jobs
+    /// The shown workspaces' placements, and the native focus of the app's window if the job carries it. With Space moves,
+    /// the job sends its windows back to the active desktop with the batch's other moves, and waits for them (plus any
+    /// fast-path moves of the same app in `extraBroughtBack`) before the native focus
+    case shown(ShownJobs, focus: (@Sendable (isolated AxApp) -> Void)?, moves: SpaceMoveBatch?, extraBroughtBack: [SpaceMove] = [])
+    /// The parks on the parking desktop (``ParkTarget/onMacosSpace``), before the app's shown job. They make no AX write:
+    /// their moves go with the batch's other moves, once the shown jobs wrote. So they don't wait, unless a window parks
+    /// in a corner because it can't move (it shows on every Space): that write goes at once
+    case spaceParks(SpaceMoveBatch)
+    /// The other parks, which wait for the shown jobs
     case parks(waitingFor: ShownJobs)
 }
 
@@ -473,7 +625,7 @@ nonisolated func waitUntilOnScreen(
 }
 
 /// From the shown job's last write. The parks' deadline cuts it short (see ``LivePlatform``'s `parkWaitLimit`)
-nonisolated private let onScreenWaitLimit: DispatchTimeInterval = .milliseconds(100)
+nonisolated let onScreenWaitLimit: DispatchTimeInterval = .milliseconds(100)
 
 /// The window's x as the window server shows it. nil once the window is gone
 nonisolated private func windowServerX(_ windowId: UInt32) -> CGFloat? {
@@ -486,16 +638,29 @@ nonisolated private func windowServerX(_ windowId: UInt32) -> CGFloat? {
 
 /// A window of the app for ``PlacementState``, on the app's thread
 nonisolated private final class AxPlacementWindow: PlacementWindow {
+    let windowId: UInt32
     let ax: AXUIElement
     let animations: AnimationsOff
+    /// The batch's moves, which this window's move joins. nil: it moves at once
+    let moves: SpaceMoveBatch?
     let isCurrentNow: @Sendable () -> Bool
     /// Whether the app took the last position write. `setFrame`'s result says only that the write was sent: a window
     /// that refuses it, an AX timeout and `--read-only` don't move
     private(set) var didWritePosition = false
+    /// The desktop that a move back (not a park) sent the window to
+    private(set) var didMoveBackTo: SpaceId? = nil
 
-    init(ax: AXUIElement, animations: AnimationsOff, isCurrentNow: @escaping @Sendable () -> Bool) {
+    init(
+        windowId: UInt32,
+        ax: AXUIElement,
+        animations: AnimationsOff,
+        moves: SpaceMoveBatch? = nil,
+        isCurrentNow: @escaping @Sendable () -> Bool,
+    ) {
+        self.windowId = windowId
         self.ax = ax
         self.animations = animations
+        self.moves = moves
         self.isCurrentNow = isCurrentNow
     }
 
@@ -515,6 +680,20 @@ nonisolated private final class AxPlacementWindow: PlacementWindow {
         if isCurrent(), let size { ax.set(Ax.sizeAttr, size) }
         return true
     }
+
+    func moveToSpace(_ space: SpaceId, parks: Bool) -> Bool {
+        guard isCurrent(), let spaces = MacosSpaces.shared else { return false }
+        animations.waitForTheFirstWrite() // A parks job's first move waits for the shown jobs
+        // A window that shows on every Space (or that is gone) has no one Space: it can't move
+        guard isCurrent(), spaces.space(of: windowId) != nil else { return false }
+        if let moves {
+            moves.move(SpaceMove(windowId: windowId, space: space, parks: parks, isCurrent: isCurrentNow))
+        } else {
+            spaces.move([windowId], to: space, parks: parks)
+        }
+        if !parks { didMoveBackTo = space }
+        return true
+    }
 }
 
 /// Turns the app's animations off before the first window write, and back on in ``restore()``.
@@ -528,15 +707,23 @@ nonisolated private final class AnimationsOff {
     private let beforeFirstWrite: (() -> Void)?
     /// nil until the first write
     private var wasEnabled: Bool? = nil
+    private var didWait = false
 
     init(_ app: AXUIElement, beforeFirstWrite: (() -> Void)? = nil) {
         self.app = app
         self.beforeFirstWrite = beforeFirstWrite
     }
 
+    /// Before a window's first write or Space move: a parks job waits there for the shown jobs. Once per job
+    func waitForTheFirstWrite() {
+        if didWait { return }
+        didWait = true
+        beforeFirstWrite?()
+    }
+
     func turnOff() {
         if wasEnabled != nil { return }
-        beforeFirstWrite?()
+        waitForTheFirstWrite()
         let wasEnabled = app.get(Ax.enhancedUserInterfaceAttr) == true
         if wasEnabled {
             app.set(Ax.enhancedUserInterfaceAttr, false)

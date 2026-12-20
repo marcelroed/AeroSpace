@@ -18,10 +18,7 @@ nonisolated enum AxUiElementWindowType: String {
 // Covered by tests in ./axDumps in the repo root
 nonisolated extension AxUiElementMock {
     // 'isDialogHeuristic' function name is referenced in the guide
-    func isDialogHeuristic(
-        _ id: KnownBundleId?,
-        _ windowLevel: MacOsWindowLevel?,
-    ) -> Bool {
+    func isDialogHeuristic(_ id: KnownBundleId?) -> Bool {
         // Note: a lot of windows don't have title on startup. So please don't rely on the title
 
         if id == .iphonesimulator {
@@ -204,7 +201,7 @@ nonisolated extension AxUiElementMock {
         if windowLevel == nil && kindNeedsWindowLevel(id) { return nil }
         return .new(
             isWindow: isWindowHeuristic(axApp: axApp, id, activationPolicy, windowLevel),
-            isDialog: { isDialogHeuristic(id, windowLevel) },
+            isDialog: { isDialogHeuristic(id) },
         )
     }
 }

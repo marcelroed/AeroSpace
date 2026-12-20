@@ -145,4 +145,29 @@ struct ListingDeadlinesTest {
         for _ in 0 ..< 10 { await Task.yield() }
         world.sessions.cancelHeavy()
     }
+
+    /// An App-Napped background app that answers late with the exact same windows AeroSpace already knows must not
+    /// schedule a `.lateListing` refresh or stretch its deadline (otherwise multiple App-Napped apps cascade forever)
+    @Test
+    func anUnchangedLateAnswerDoesntScheduleAHeavyRefresh() async throws {
+        let deadlines = ListingDeadlines(minDeadline: .nanoseconds(1), maxDeadline: .milliseconds(20)) { _ in }
+        let slowness = Gate()
+        fake.resetCalls()
+
+        let checked = Gate()
+        let late = try await deadlines.list(7, hasDeadline: true, needsRefresh: { _ in
+            checked.open()
+            return false
+        }) { () async throws(CancellationError) -> [Int]? in
+            await slowness.wait()
+            return [1]
+        }
+        expectEqual(late, nil)
+        slowness.open()
+        await checked.wait()
+
+        #expect(world.sessions.isHeavyIdle)
+        expectEqual(fake.calls(of: .listWindows), [])
+        expectEqual(deadlines.deadline(7), .nanoseconds(1))
+    }
 }

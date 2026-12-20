@@ -112,6 +112,14 @@ extension Shell where T == any Command {
         }
     }
 
+    /// Compound commands may act on the focused window even if the first command switches workspaces.
+    var focusReadPolicy: FocusReadPolicy {
+        guard case .cmd(let command) = self else { return .standard }
+        return command is WorkspaceCommand || command is WorkspaceBackAndForthCommand || command is SummonWorkspaceCommand
+            ? .workspaceSwitch
+            : .standard
+    }
+
     @discardableResult func run(_ env: CmdEnv, _ stdin: consuming CmdStdin) async -> CmdResult {
         let io = CmdIo(stdin: stdin)
         let exitCode = await run(env, io)

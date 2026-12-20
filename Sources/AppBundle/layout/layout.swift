@@ -4,7 +4,9 @@ import Common
 /// The placement batch of P4. Its order is the contract: the unparks of the popups, the visible workspaces' placements,
 /// then a park per window of the invisible workspaces (to reduce flicker), then the parks of their popups (see
 /// ``popupPlacements(_:_:)``). While AeroSpace is disabled, every workspace's placements: every window unparks. A floating
-/// child window parks before its parent and unparks after it (see ``floatingChildDepths(_:_:)``)
+/// child window parks before its parent and unparks after it (see ``floatingChildDepths(_:_:)``). The shown placements go
+/// the most recently used window first (``mostRecentFirst()``). The tiles, the floating windows and their popups park on
+/// the parking desktop (``ParkTarget/onMacosSpace``)
 func placements() -> [Placement] {
     // No screens (e.g., the screens disappeared in the middle of the refresh session): wait for them. Don't hide windows in
     // the corners of a monitor that doesn't exist. AeroSpace can't be disabled while there are no screens (EnableCommand),
@@ -33,15 +35,16 @@ func placements() -> [Placement] {
             let corner = monitors.hideCorner(of: monitor)
             for window in workspace.allLeafWindowsRecursive {
                 let isZoom = window.app.knownBundleId == .zoom
+                let onMacosSpace = window.workspacePlacement?.placement.movesToParkingSpace == true
                 let target = ParkTarget(
                     corner: corner, monitor: monitor, monitors: monitors.all, isFloating: window.isFloating, isZoom: isZoom,
-                    followsParent: childDepths[window.windowId] != nil,
+                    followsParent: childDepths[window.windowId] != nil, onMacosSpace: onMacosSpace,
                 )
                 parks.append(.park(window.windowId, target))
             }
         }
     }
-    return popupPlacements.unparks + shown.sorted(byDepth: childDepths, deepestFirst: false)
+    return popupPlacements.unparks + shown.mostRecentFirst().sorted(byDepth: childDepths, deepestFirst: false)
         + parks.sorted(byDepth: childDepths, deepestFirst: true) + popupPlacements.parks
 }
 
@@ -74,6 +77,22 @@ private func floatingChildDepths(_ floating: [Window], _ parents: [WindowId: Win
 }
 
 extension [Placement] {
+    /// The most recently used window first (``TreeNode/markAsMostRecentChild()``), so the focused one. An app places its
+    /// windows one after another, and some apps are slow at it: Finder takes ~100 ms per window that moves to another
+    /// monitor, whether it writes the size twice or once. The window that the user looks at (in an accordion, the one on
+    /// top) goes first then: with five Finder windows, `move-workspace-to-monitor` shows the focused one after ~120 ms,
+    /// not after up to ~600 ms in tree order
+    fileprivate func mostRecentFirst() -> [Placement] {
+        let windows: [TreeNode] = compactMap { Window.get(byId: $0.windowId) }
+        var rank: [WindowId: Int] = [:]
+        for (index, node) in windows.mostRecentFirst.enumerated() {
+            if let window = node as? Window { rank[window.windowId] = index }
+        }
+        return enumerated()
+            .sorted { (rank[$0.element.windowId] ?? Int.max, $0.offset) < (rank[$1.element.windowId] ?? Int.max, $1.offset) }
+            .map(\.element)
+    }
+
     /// Stable, by the depth of the window in `childDepths` (0 if it isn't there)
     fileprivate func sorted(byDepth childDepths: [WindowId: Int], deepestFirst: Bool) -> [Placement] {
         if childDepths.isEmpty { return self }
@@ -104,12 +123,23 @@ private func popupPlacements(_ popups: [Window], _ parents: [WindowId: WindowId]
             let monitor = workspace.workspaceMonitor
             let target = ParkTarget(
                 corner: monitors.hideCorner(of: monitor), monitor: monitor, monitors: monitors.all, isFloating: false, isZoom: false,
-                followsParent: true,
+                followsParent: true, onMacosSpace: placement.movesToParkingSpace,
             )
             parks.append(.park(popup.windowId, target))
         }
     }
     return (unparks, parks)
+}
+
+extension WorkspacePlacement {
+    /// A macOS fullscreen window (and its popups) has its own Space, and a hidden app's window shows nowhere: they park in
+    /// the corner
+    fileprivate var movesToParkingSpace: Bool {
+        switch self {
+            case .tiling, .floating: true
+            case .macosFullscreen, .macosHiddenApp: false
+        }
+    }
 }
 
 extension Workspace {

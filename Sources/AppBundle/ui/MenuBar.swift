@@ -54,7 +54,9 @@ private func workspacesSection(_ viewModel: TrayMenuModel) -> some View {
         Button {
             Task.startUnstructured {
                 guard let token: RunSessionGuard = .isServerEnabled else { return }
-                try await world.sessions.light(.menuBarButton, token) { _ = Workspace.get(byName: workspace.name).focusWorkspace() }
+                try await world.sessions.light(.menuBarButton, token, focusRead: .workspaceSwitch) {
+                    _ = Workspace.get(byName: workspace.name).focusWorkspace()
+                }
             }
         } label: {
             Toggle(isOn: .constant(workspace.isFocused)) {

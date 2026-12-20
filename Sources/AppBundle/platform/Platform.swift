@@ -160,6 +160,9 @@ nonisolated enum NativeFactsRead: Equatable, Sendable {
 nonisolated struct FocusedWindow: Equatable, Sendable {
     let app: AppInfo
     let windowId: WindowId
+    /// True when AX reported no focused window (or one away from the active desktop) and the front window on the parking
+    /// desktop stood in for it (``FocusedWindowRead/parked(_:)``)
+    var isParked: Bool = false
 }
 
 nonisolated enum NativeChange: Equatable, Sendable {
