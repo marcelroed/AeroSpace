@@ -7,6 +7,17 @@ import Testing
 
 @Suite(.aeroSpaceGlobalState)
 struct TrayMenuModelTest {
+    @Test
+    func requestingPermissionWakesThePoll() {
+        let model = TrayMenuModel()
+        model.axPermissionStatus = .waiting
+        let poll = Task.startUnstructured { try? await Task.sleep(for: .seconds(1)) }
+        defer { poll.cancel() }
+        model.axPermissionPoll = poll
+        model.axPermissionStatus = .waitingWithPrompt
+        #expect(poll.isCancelled)
+    }
+
     nonisolated enum TrayTree: Sendable {
         /// Only the empty focused workspace
         case empty

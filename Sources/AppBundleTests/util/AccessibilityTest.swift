@@ -5,6 +5,15 @@ import Testing
 
 @Suite
 struct AccessibilityTest {
+    @Test
+    func promptAndPollCheckTheSameApplications() {
+        let prompt = axTrustedCheckOptions(prompt: true)
+        let poll = axTrustedCheckOptions(prompt: false)
+        expectEqual(prompt[axTrustedCheckOptionPrompt] as? Bool, true)
+        expectEqual(poll[axTrustedCheckOptionPrompt] as? Bool, false)
+        expectEqual(prompt.compactMapValues { $0 as? String }, poll.compactMapValues { $0 as? String })
+    }
+
     // RB-07: an app that returned an unexpected value used to crash AeroSpace
     @Test
     func testSizeAndPositionGettersReturnNilForUnexpectedValues() {

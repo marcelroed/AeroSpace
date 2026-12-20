@@ -4,26 +4,60 @@ import PrivateApi
 import Synchronization
 
 func waitForAccessibilityPermission_nonCancellable() async {
-    let options = [axTrustedCheckOptionPrompt: true]
+    checkIsAeroSpaceApp("Check Accessibility permission")
+    let model = world.ui.trayMenuModel
+    let promptOptions = axTrustedCheckOptions(prompt: true) as CFDictionary
+    let pollOptions = axTrustedCheckOptions(prompt: false) as CFDictionary
     while true {
-        let model = world.ui.trayMenuModel
-        let status = model.axPermissionStatus == .waitingWithPrompt
-            ? AXIsProcessTrustedWithOptions(options as CFDictionary)
-            : AXIsProcessTrusted()
-        if status {
+        let prompt = model.axPermissionStatus == .waitingWithPrompt
+        if AXIsProcessTrustedWithOptions(prompt ? promptOptions : pollOptions) {
             model.axPermissionStatus = .granted
-            break
-        }
-        if model.axPermissionStatus == .waitingWithPrompt {
-            resetAccessibility() // Because macOS doesn't reset it for us when the app signature changes...
+            return
         }
         model.axPermissionStatus = .waiting
-        try? await Task.sleep(for: .seconds(1))
+        if prompt {
+            await resetAccessibility()
+            if #available(macOS 27.3, *) {
+                // macOS no longer shows its own prompt.
+                showAccessibilityPermissionPrompt()
+            }
+        }
+        if model.axPermissionStatus != .waiting { continue }
+        let poll = Task.startUnstructured { try? await Task.sleep(for: .seconds(1)) }
+        model.axPermissionPoll = poll
+        await poll.value
+        model.axPermissionPoll = nil
     }
 }
 
-private func resetAccessibility() {
-    _ = try? Process.run(URL(filePath: "/usr/bin/tccutil"), arguments: ["reset", "Accessibility", aeroSpaceAppId])
+func axTrustedCheckOptions(prompt: Bool) -> [String: Any] {
+    var options: [String: Any] = [axTrustedCheckOptionPrompt: prompt]
+    // Look up the 27.3 keys at runtime so we can still build with earlier SDKs.
+    if #available(macOS 27.3, *),
+       let bundle = CFBundleGetBundleWithIdentifier("com.apple.ApplicationServices" as CFString)
+    {
+        func constant(_ name: String) -> String? {
+            guard let address = unsafe CFBundleGetDataPointerForName(bundle, name as CFString) else { return nil }
+            return unsafe address.load(as: CFString.self) as String
+        }
+        if let key = constant("kAXTrustedCheckOptionTargetBundleIdentifier"),
+           let value = constant("kAXTrustedCheckTargetAllApplications")
+        {
+            options[key] = value
+        }
+    }
+    return options
+}
+
+/// A stale grant can still refer to an old signing certificate. Finish resetting before the user grants access again.
+private func resetAccessibility() async {
+    await withCheckedContinuation { continuation in
+        Thread.detachNewThread {
+            let process = try? Process.run(URL(filePath: "/usr/bin/tccutil"), arguments: ["reset", "Accessibility", aeroSpaceAppId])
+            process?.waitUntilExit()
+            continuation.resume()
+        }
+    }
 }
 
 // The AX attributes are read and written on the AX app threads

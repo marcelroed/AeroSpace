@@ -12,7 +12,10 @@ final class TrayMenuModel {
     /// A copy of `world.isEnabled`, which the views can observe
     var isEnabled: Bool = true
     var sponsorshipMessage: String = sponsorshipPrompts.randomElement().orDie()
-    var axPermissionStatus: AxPermissionStatus = .waitingWithPrompt
+    var axPermissionStatus: AxPermissionStatus = .waitingWithPrompt {
+        didSet { axPermissionPoll?.cancel() } // Retry immediately when the user requests the prompt from the menu
+    }
+    @ObservationIgnored var axPermissionPoll: Task<Void, Never>? = nil
     // Only the menu shows these, and nothing notifies us when they change. They are polled when a menu opens, not on
     // every refresh: the editor lookup asks LaunchServices (about 100 µs)
     var appearanceTheme: AppearanceTheme = .current
