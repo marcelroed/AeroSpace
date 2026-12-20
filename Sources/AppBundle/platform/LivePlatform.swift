@@ -177,9 +177,25 @@ final class LivePlatform: Platform {
     }
 
     func nativeFacts(_ windows: [AppInfo: [WindowId]]) async throws(CancellationError) -> [WindowId: NativeFacts] {
-        try await observe(windows) { _ in
+        guard !windows.isEmpty else { return [:] }
+        // The desktop listing excludes minimized windows, and native fullscreen has its own Space.
+        let parked = batchSpaces().onParkingSpace
+        var result: [WindowId: NativeFacts] = [:]
+        var toRead: [AppInfo: [WindowId]] = [:]
+        for (app, ids) in windows {
+            for id in ids {
+                if parked.contains(id) {
+                    result[id] = NativeFacts(isFullscreen: false, isMinimized: false)
+                } else {
+                    toRead[app, default: []].append(id)
+                }
+            }
+        }
+        guard !toRead.isEmpty else { return result }
+        let read = try await observe(toRead) { _ in
             { @Sendable axApp, raws, isAbandoned in axApp.nativeFacts(raws, isAbandoned) }
         }
+        return result.merging(read) { _, new in new }
     }
 
     func debugInfos(_ windows: [AppInfo: [WindowId]]) async throws(CancellationError) -> [WindowId: WindowDebugInfo] {
