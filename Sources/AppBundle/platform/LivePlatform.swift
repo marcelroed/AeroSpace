@@ -154,7 +154,8 @@ final class LivePlatform: Platform {
 
     func classify(_ windows: [AppInfo: [WindowId]]) async throws(CancellationError) -> [WindowId: DetectedWindow] {
         if windows.isEmpty { return [:] } // An idle heavy refresh classifies nothing: no window server query
-        let levels = onScreenWindowLevels()
+        let levels = await onScreenWindowLevels()
+        try checkCancellation()
         var toClassify: [AppInfo: [WindowId]] = [:]
         for (app, ids) in windows {
             // An off-screen window whose kind depends on its level has no kind yet: no AX job for it
@@ -199,7 +200,8 @@ final class LivePlatform: Platform {
     }
 
     func debugInfos(_ windows: [AppInfo: [WindowId]]) async throws(CancellationError) -> [WindowId: WindowDebugInfo] {
-        let levels = onScreenWindowLevels()
+        let levels = await onScreenWindowLevels()
+        try checkCancellation()
         return try await observe(windows) { app in
             let read = debugInfoRead(app, levels)
             return { @Sendable axApp, raws, isAbandoned in eachUntilAbandoned(raws, isAbandoned) { raw in read(axApp, raw) } }
@@ -227,9 +229,9 @@ final class LivePlatform: Platform {
     }
 
     func kind(_ id: WindowId) async -> AxUiElementWindowType? {
+        let level = await onScreenWindowLevels()[id.raw]
         guard let app = liveApp(of: id) else { return nil }
         let classifier = app.classifier
-        let level = onScreenWindowLevels()[id.raw]
         return await read(id) { @Sendable axApp, raw in
             axApp.window(raw)?.getWindowType(axApp: axApp.element, classifier.appId, classifier.nsApp.activationPolicy, level)
         }
@@ -241,8 +243,9 @@ final class LivePlatform: Platform {
     }
 
     func debugInfo(_ id: WindowId) async -> WindowDebugInfo? {
+        let levels = await onScreenWindowLevels()
         guard let app = liveApp(of: id), let ax = app.ax else { return nil }
-        let read = debugInfoRead(app, onScreenWindowLevels())
+        let read = debugInfoRead(app, levels)
         let raw = id.raw
         return await ax.run { axApp in read(axApp, raw) }
     }
@@ -740,9 +743,10 @@ nonisolated private struct WindowClassifier: Sendable {
 
 /// The level of every on-screen window: one query per classification. An off-screen window (minimized, of a hidden app, on
 /// another Space) is missing: its level is unknown (RB-35, RB-85)
-private func onScreenWindowLevels() -> [UInt32: MacOsWindowLevel] {
+@concurrent
+private nonisolated func onScreenWindowLevels() async -> [UInt32: MacOsWindowLevel] {
     let options = CGWindowListOption(arrayLiteral: .excludeDesktopElements, .optionOnScreenOnly)
-    guard let windows = CGWindowListCopyWindowInfo(options, CGWindowID(0)) as? [NSDictionary] else { return [:] }
+    guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [NSDictionary] else { return [:] }
     var result: [UInt32: MacOsWindowLevel] = [:]
     for window in windows {
         guard let layer = (window[kCGWindowLayer] as? NSNumber)?.intValue,
