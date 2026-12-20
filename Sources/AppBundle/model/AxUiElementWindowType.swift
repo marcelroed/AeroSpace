@@ -44,8 +44,12 @@ nonisolated extension AxUiElementMock {
             return true
         }
         if id == .photoBooth { return true }
-        if id == .ghostty {
-            return get(Ax.fullscreenButtonAttr)?.get(Ax.enabledAttr) != true &&
+        if id == .ghostty || id == .rex {
+            let fullscreen = get(Ax.fullscreenButtonAttr)
+            // Rex terminals can disable both buttons when the toolbar moves. Settings has no fullscreen button,
+            // even when the theme import picker disables its close button.
+            if id == .rex && fullscreen == nil { return true }
+            return fullscreen?.get(Ax.enabledAttr) != true &&
                 get(Ax.closeButtonAttr)?.get(Ax.enabledAttr) == true
         }
         // Heuristic: float windows without fullscreen button (such windows are not designed to be big)
