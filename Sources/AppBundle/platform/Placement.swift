@@ -82,9 +82,17 @@ nonisolated protocol PlacementWindow {
     func moveToSpace(_ space: SpaceId, parks: Bool) -> Bool
 }
 
-/// The state of a window's placements, which AxApp keeps per window on the app's thread (FakePlatform keeps the same). A
-/// placement checks the state, reads the window, updates the state and writes the window in one job, so that no other
-/// placement of the window runs in between (the 90a7c672 race of a park's read is gone)
+/// One decision for the live platform, the AX worker and the test platform. A floating window's
+/// size can be read independently of its Space move.
+nonisolated enum PlacementPlan: Equatable, Sendable {
+    case noop
+    case moveToSpace(SpaceId, parks: Bool, rememberSize: Bool = false)
+    case accessibility
+}
+
+/// The state of a window's placements, which AxApp keeps per window (FakePlatform keeps the same). A placement checks the
+/// state, reads the window, updates the state and writes the window in one job, so that no other placement of the window
+/// runs in between (the 90a7c672 race of a park's read is gone)
 nonisolated struct PlacementState {
     /// Set while the window is parked
     private var parked: Parked? = nil
@@ -92,7 +100,7 @@ nonisolated struct PlacementState {
     /// a floating window parks or the size is remembered (`layout tiling`, `enable on`)
     private(set) var lastFloatingSize: CGSize?
     /// Where the window was last seen: what the platform's last read of its rect found (``recordRead(_:)``), or the
-    /// frame that the last `.frame` placement found it at or wrote
+    /// frame that the last `.frame` or `.floating` placement found it at or wrote
     private var lastFrame: Rect? = nil
     /// The desktop that the window's last Space move sent it to. nil until one. A park on the parking desktop doesn't set
     /// ``parked``: the window keeps its frame there, so that its unpark only moves it back
@@ -111,50 +119,60 @@ nonisolated struct PlacementState {
     /// A read of the window's rect outside the placements (e.g., the drag of a tile) found it at `rect`. nil: unknown
     mutating func recordRead(_ rect: Rect?) { lastFrame = rect }
 
-    /// `trustsLastSeen`: the caller promises that a heavy refresh's P4 follows and checks the windows. Then the re-park of a
-    /// window that the last park wrote to this corner makes no AX call: if the app or the user moved the window meanwhile,
-    /// P4 puts it back. `spaces`: the desktops of the batch. Any other placement than a park on the parking desktop brings
-    /// the window back to the active desktop after its AX writes (``bringToShownSpace(_:_:_:)``)
+    /// The target of the latest direct move, which may still be waiting for its batch.
+    mutating func recordSpaceMove(to space: SpaceId) { self.space = space }
+
+    /// A light session can trust the cached frame because its heavy refresh verifies it afterwards.
+    func plan(for placement: Placement, trustsLastSeen: Bool, spaces: BatchSpaces) -> PlacementPlan {
+        switch placement {
+            case .park(let id, let target):
+                guard target.onMacosSpace, let parking = spaces.parking else { return .accessibility }
+                if space == parking && spaces.onParkingSpace.contains(id) { return .noop }
+                return .moveToSpace(parking, parks: true, rememberSize: target.isFloating && parked == nil)
+            case .frame(_, let topLeft, let size):
+                let frame = Rect(topLeftX: topLeft.x, topLeftY: topLeft.y, width: size.width, height: size.height)
+                guard trustsLastSeen, parked == nil, lastFrame?.isAt(frame) == true else { return .accessibility }
+            case .floating(_, let target):
+                guard trustsLastSeen, parked == nil, canStayFloating(target) else { return .accessibility }
+            case .leave, .unparkPopup:
+                guard parked == nil else { return .accessibility }
+        }
+        guard let shown = returnSpace(for: placement.windowId, in: spaces) else { return .noop }
+        return .moveToSpace(shown, parks: false)
+    }
+
+    private func canStayFloating(_ target: FloatingTarget) -> Bool {
+        guard target.isShown else { return false }
+        if target.monitors.count == 1 { return true }
+        guard let lastFrame else { return false }
+        return floatingTopLeft(current: lastFrame, target: target) == nil
+    }
+
+    /// A desktop switch can leave a window on the parking desktop even if our last move sent it elsewhere.
+    private func returnSpace(for id: WindowId, in spaces: BatchSpaces) -> SpaceId? {
+        guard let shown = spaces.shown else { return nil }
+        if let space, space != shown { return shown }
+        return spaces.onParkingSpace.contains(id) ? shown : nil
+    }
+
+    /// The AX worker plans again when its turn comes so it sees the results of earlier writes.
     mutating func apply(_ placement: Placement, to window: some PlacementWindow, trustsLastSeen: Bool, spaces: BatchSpaces = .none) {
-        guard window.isCurrent() else { return } // Before any AX call: termination waits for this job
-        if case .park(let id, let target) = placement, target.onMacosSpace, let parking = spaces.parking,
-           parkOnSpace(id, parking, target, window, spaces)
-        {
-            return
+        guard window.isCurrent() else { return }
+        switch plan(for: placement, trustsLastSeen: trustsLastSeen, spaces: spaces) {
+            case .noop: return
+            case .moveToSpace(let target, let parks, let rememberSize):
+                if rememberSize { rememberFloatingSize(of: window) }
+                if window.moveToSpace(target, parks: parks) {
+                    space = target
+                    return
+                }
+                // A window on every Space still needs to park in the corner.
+                guard parks, window.isCurrent() else { return }
+            case .accessibility: break
         }
         applyOnMonitor(placement, to: window, trustsLastSeen: trustsLastSeen)
-        bringToShownSpace(placement.windowId, window, spaces)
-    }
-
-    /// A park of ``ParkTarget/onMacosSpace``: the window moves to the parking desktop as it is. A window that the window
-    /// server shows there already doesn't move. false if the window can't move (the caller parks it in the corner then)
-    private mutating func parkOnSpace(
-        _ id: WindowId,
-        _ parking: SpaceId,
-        _ target: ParkTarget,
-        _ window: some PlacementWindow,
-        _ spaces: BatchSpaces,
-    ) -> Bool {
-        if space == parking && spaces.onParkingSpace.contains(id) { return true }
-        // A floating window's size, for `layout floating` (a corner park remembered it already). Its unpark leaves it where
-        // it is: it keeps its frame on the parking desktop
-        if target.isFloating && parked == nil, let rect = window.rect() {
-            lastFloatingSize = rect.size
-        }
-        if window.moveToSpace(parking, parks: true) {
-            space = parking
-            return true
-        }
-        return !window.isCurrent() // A stale park stops here
-    }
-
-    /// The window belongs on the active desktop: it moves there if a Space move sent it elsewhere, or if the window server
-    /// showed it on the parking desktop (e.g. the user switched desktops, see ``BatchSpaces/onParkingSpace``). After the AX
-    /// writes: a window that comes back from the parking desktop shows at once where it belongs
-    private mutating func bringToShownSpace(_ id: WindowId, _ window: some PlacementWindow, _ spaces: BatchSpaces) {
-        guard let shown = spaces.shown else { return }
-        let isAway = space.map { $0 != shown } == true || spaces.onParkingSpace.contains(id)
-        if isAway && window.moveToSpace(shown, parks: false) {
+        // Bring the window back after its frame is in place.
+        if let shown = returnSpace(for: placement.windowId, in: spaces), window.moveToSpace(shown, parks: false) {
             space = shown
         }
     }
@@ -163,9 +181,7 @@ nonisolated struct PlacementState {
     private mutating func applyOnMonitor(_ placement: Placement, to window: some PlacementWindow, trustsLastSeen: Bool) {
         switch placement {
             case .frame(_, let topLeft, let size):
-                // It writes only a window that isn't there: each write makes the app lay out the window again. It reads
-                // first, unless the window is known to be elsewhere: parked, or last seen at another frame. A skipped read
-                // always becomes a write, because `lastFrame` may be stale: the app or the user may have moved the window
+                // A changed frame needs a write anyway. Only read when it could save a write.
                 let frame = Rect(topLeftX: topLeft.x, topLeftY: topLeft.y, width: size.width, height: size.height)
                 let isKnownElsewhere = parked != nil || lastFrame.map { !$0.isAt(frame) } == true
                 let isThere = !isKnownElsewhere && window.rect().map { $0.isAt(frame) } == true
@@ -181,12 +197,17 @@ nonisolated struct PlacementState {
                     // Unparked once it's written. A stale unpark leaves the window parked for the next one
                     guard window.setFrame(topLeft: topLeft, size: nil) else { return }
                     self.parked = nil
+                    lastFrame = nil
+                    if trustsLastSeen && canStayFloating(target) { return }
                 }
-                guard window.isCurrent(), let rect = window.rect(),
-                      let topLeft = floatingTopLeft(current: rect, target: target),
+                guard window.isCurrent(), let rect = window.rect() else { return }
+                lastFrame = rect
+                guard let topLeft = floatingTopLeft(current: rect, target: target),
                       topLeft != rect.topLeftCorner
                 else { return }
-                window.setFrame(topLeft: topLeft, size: nil)
+                if window.setFrame(topLeft: topLeft, size: nil) {
+                    lastFrame = Rect(topLeftX: topLeft.x, topLeftY: topLeft.y, width: rect.width, height: rect.height)
+                }
             case .park(_, let target):
                 if parked == nil {
                     guard let rect = window.rect() else { return }

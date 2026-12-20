@@ -508,6 +508,94 @@ struct PlacementTest {
         expectEqual(fake.windows[2]?.space, secondDesktop)
     }
 
+    /// A trusting batch (light session L5) doesn't read a tile already at its last frame or a floating window already on
+    /// its single monitor: unparking from the parking desktop costs zero AX calls, and P4 (`trustsLastSeen: false`) catches
+    /// any drift right after
+    @Test
+    func aTrustingBatchSkipsAxReadsForTilesAndFloatingWindowsAtTheirLastFrame() {
+        let workspace = setUpParkingOnSpace("h_tiles(1) floating(2)", workspace: "a")
+        testWindow(1).rect = rect(100, 100, 400, 300)
+        testWindow(2).rect = rect(200, 200, 300, 200)
+        #expect(workspace.focusWorkspace())
+        fake.apply(placements())
+        let tileFrame = testWindow(1).rect
+        #expect(Workspace.get(byName: "b").focusWorkspace())
+        fake.apply(placements())
+
+        #expect(workspace.focusWorkspace())
+        fake.resetCalls()
+        fake.apply(placements(), focus: nil, trustsLastSeen: true)
+        expectEqual(fake.calls(of: .axRead), [])
+        expectEqual(fake.calls(of: .frame), [])
+        expectEqual(fake.calls(of: .moveToSpace), [.moveToSpace(2, firstDesktop), .moveToSpace(1, firstDesktop)])
+
+        // An app moves the tile behind AeroSpace's back: P4 reads it and puts it back
+        testWindow(1).rect = rect(50, 50, 400, 300)
+        fake.resetCalls()
+        fake.apply(placements(), focus: nil, trustsLastSeen: false)
+        expectEqual(fake.calls(of: .axRead, 1), [.axRead(1)])
+        expectEqual(testWindow(1).rect, tileFrame)
+    }
+
+    /// ``PlacementState/plan(for:trustsLastSeen:spaces:)`` identifies placements that need no AX call on the
+    /// app's thread: already-parked windows are no-ops, newly space-parked windows and trusting unparks at `lastFrame` are
+    /// pure Space moves, and placements needing AX reads or writes stay on the app thread
+    @Test
+    func planIdentifiesNoopsPureSpaceMovesAndAxRequiredPlacements() {
+        let frame = rect(0, 0, 1920, 1079)
+        let otherFrame = rect(0, 0, 960, 1079)
+        let cornerTarget = parkTarget(.bottomRightCorner, testMonitor)
+        var target = cornerTarget
+        target.onMacosSpace = true
+        let floatingTarget = FloatingTarget(monitor: testMonitor, monitors: NonEmptyArray(testMonitor), isShown: true)
+        var state = PlacementState(lastFloatingSize: frame.size)
+        state.recordRead(frame)
+
+        let shownSpaces = BatchSpaces(shown: firstDesktop, parking: secondDesktop, onParkingSpace: [])
+        let parkedSpaces = BatchSpaces(shown: firstDesktop, parking: secondDesktop, onParkingSpace: [1])
+
+        // Newly parking onto the parking desktop: pure Space move
+        expectEqual(state.plan(for: .park(1, target), trustsLastSeen: true, spaces: shownSpaces), .moveToSpace(secondDesktop, parks: true))
+        expectEqual(state.plan(for: .park(1, cornerTarget), trustsLastSeen: true, spaces: shownSpaces), .accessibility)
+        expectEqual(state.plan(for: .park(1, target), trustsLastSeen: true, spaces: .none), .accessibility)
+
+        var floatingPark = parkTarget(.bottomRightCorner, testMonitor, isFloating: true)
+        floatingPark.onMacosSpace = true
+        expectEqual(
+            state.plan(for: .park(1, floatingPark), trustsLastSeen: true, spaces: shownSpaces),
+            .moveToSpace(secondDesktop, parks: true, rememberSize: true),
+        )
+
+        // Already parked on the parking desktop, even during a full refresh
+        state.recordSpaceMove(to: secondDesktop)
+        expectEqual(state.plan(for: .park(1, target), trustsLastSeen: false, spaces: parkedSpaces), .noop)
+
+        // Unparking back to the active desktop at the same frame: pure Space move on trusting batch, AX read on P4
+        expectEqual(
+            state.plan(for: .frame(1, topLeft: frame.topLeftCorner, size: frame.size), trustsLastSeen: true, spaces: parkedSpaces),
+            .moveToSpace(firstDesktop, parks: false),
+        )
+        expectEqual(
+            state.plan(for: .frame(1, topLeft: frame.topLeftCorner, size: frame.size), trustsLastSeen: false, spaces: parkedSpaces),
+            .accessibility,
+        )
+        expectEqual(
+            state.plan(for: .frame(1, topLeft: otherFrame.topLeftCorner, size: otherFrame.size), trustsLastSeen: true, spaces: parkedSpaces),
+            .accessibility,
+        )
+        expectEqual(
+            state.plan(for: .floating(1, floatingTarget), trustsLastSeen: true, spaces: parkedSpaces),
+            .moveToSpace(firstDesktop, parks: false),
+        )
+
+        // Already on the active desktop at the same frame: no-op on trusting batch
+        state.recordSpaceMove(to: firstDesktop)
+        expectEqual(
+            state.plan(for: .frame(1, topLeft: frame.topLeftCorner, size: frame.size), trustsLastSeen: true, spaces: shownSpaces),
+            .noop,
+        )
+    }
+
     private func parkTarget(
         _ corner: OptimalHideCorner,
         _ monitor: MonitorInfo,
