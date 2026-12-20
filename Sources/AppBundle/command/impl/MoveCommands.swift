@@ -55,7 +55,7 @@ struct MoveCommand: nonisolated Command {
                 let siblingIndex = parent.children.firstIndex(of: window).orDie() + direction.focusOffset
                 let sibling = parent.orientation == direction.orientation ? parent.children.getOrNil(atIndex: siblingIndex) : nil
                 if let container = sibling as? TilingContainer {
-                    moveIn(window, container)
+                    window.move(into: container, direction: direction)
                 } else if sibling != nil {
                     window.move(to: parent, at: siblingIndex, weight: .keep) // The window and the sibling window trade places
                 } else {
@@ -65,21 +65,6 @@ struct MoveCommand: nonisolated Command {
                 throw "moving floating windows isn't yet supported" // todo
             case .macosFullscreen, .macosHiddenApp:
                 throw CmdFail(moveOutMacosUnconventionalWindow)
-        }
-    }
-
-    /// Moves the window into `container`: the way follows the most recent children down to a container with the move's
-    /// orientation (the window becomes its first child) or to a window (the window goes after it)
-    private func moveIn(_ window: Window, _ container: TilingContainer) {
-        var target: TreeNode = container
-        while let it = target as? TilingContainer, it.orientation != direction.orientation {
-            target = it.mostRecentChild.orDie("Empty containers must be detached during normalization")
-        }
-        if let target = target as? TilingContainer {
-            window.move(to: target, at: 0)
-        } else {
-            let (parent, index) = target.tilingSlot.orDie()
-            window.move(to: parent, at: index + 1)
         }
     }
 
@@ -114,6 +99,21 @@ struct MoveCommand: nonisolated Command {
 private let moveOutMacosUnconventionalWindow = "moving macOS fullscreen, minimized windows and windows of hidden apps isn't yet supported. This behavior is subject to change"
 
 extension Window {
+    /// Both `move` and `join-with` follow the most recent children until the move's orientation matches
+    /// a container (insert first) or they reach a window (insert after it).
+    fileprivate func move(into container: TilingContainer, direction: CardinalDirection) {
+        var target: TreeNode = container
+        while let it = target as? TilingContainer, it.orientation != direction.orientation {
+            target = it.mostRecentChild.orDie("Empty containers must be detached during normalization")
+        }
+        if let target = target as? TilingContainer {
+            move(to: target, at: 0)
+        } else {
+            let (parent, index) = target.tilingSlot.orDie()
+            move(to: parent, at: index + 1)
+        }
+    }
+
     /// `--fail-if-fullscreen` and `--fail-if-macos-native-fullscreen`: fail silently if the window is fullscreen
     func failIfFullscreen(_ fullscreen: Bool, macosNativeFullscreen: Bool) async throws(CmdFail) {
         if fullscreen && isFullscreen { throw .silent }
@@ -193,11 +193,15 @@ struct JoinWithCommand: nonisolated Command {
 
     func run(_ cx: CmdContext) throws(CmdFail) {
         let window = try cx.window(windowId: windowId)
-        guard let (parent, index) = window.closestParent(hasChildrenIn: direction) else {
+        guard let neighbor = window.neighbor(direction) else {
             throw CmdFail("No windows in the specified direction")
         }
-        let container = parent.children[index + direction.focusOffset].wrap(parent.orientation.opposite, .tiles)
-        window.move(to: container, at: direction.isPositive ? 0 : nil)
+        if let container = neighbor as? TilingContainer {
+            window.move(into: container, direction: direction)
+        } else {
+            let container = neighbor.wrap(direction.orientation.opposite, .tiles)
+            window.move(to: container, at: direction.isPositive ? 0 : nil)
+        }
     }
 }
 
