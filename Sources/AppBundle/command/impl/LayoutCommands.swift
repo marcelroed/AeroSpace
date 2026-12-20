@@ -321,11 +321,14 @@ struct BalanceSizesCommand: nonisolated Command {
 }
 
 private func balance(_ parent: TilingContainer) {
+    // A resize in the same command sequence uses these weights before the next layout pass.
+    // Preserve the total along each axis so an absolute resize still works in points.
+    let equalWeight: CGFloat? = switch parent.layout {
+        case .tiles: parent.children.sum { $0.getWeight(parent.orientation) }.div(parent.children.count)
+        case .accordion: nil
+    }
     for child in parent.children {
-        switch parent.layout {
-            case .tiles: child.setWeight(parent.orientation, 1)
-            case .accordion: break
-        }
+        if let equalWeight { child.setWeight(parent.orientation, equalWeight) }
         if let child = child as? TilingContainer {
             balance(child)
         }
