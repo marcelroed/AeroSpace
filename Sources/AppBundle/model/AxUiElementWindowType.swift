@@ -131,7 +131,7 @@ nonisolated extension AxUiElementMock {
         }
 
         if id?.isFirefox != true {
-            return isWindowHeuristicOld(axApp: axApp, id)
+            return isWindowHeuristicOld(axApp: axApp)
         }
 
         // Try to filter out incredibly weird popup like AXWindows without any buttons.
@@ -145,7 +145,6 @@ nonisolated extension AxUiElementMock {
         // Make sure that the following AXWindow remain windows:
         // - macOS native file picker ("Open..." menu) (subrole == kAXDialogSubrole)
         // - telegram image viewer (subrole == kAXFloatingWindowSubrole)
-        // - Finder preview (hit space) (subrole == "Quick Look")
         // - Firefox non-native video fullscreen (about:config -> full-screen-api.macos-native-full-screen -> false, subrole == AXUnknown)
         return get(Ax.closeButtonAttr) != nil ||
             fullscreenButton != nil ||
@@ -159,7 +158,7 @@ nonisolated extension AxUiElementMock {
             get(Ax.subroleAttr) == kAXStandardWindowSubrole
     }
 
-    private func isWindowHeuristicOld(axApp: AxUiElementMock, _ id: KnownBundleId?) -> Bool { // 0.18.3 hotfix
+    private func isWindowHeuristicOld(axApp: AxUiElementMock) -> Bool { // 0.18.3 hotfix
         lazy var subrole = get(Ax.subroleAttr)
         lazy var title = get(Ax.titleAttr) ?? ""
 
@@ -185,8 +184,7 @@ nonisolated extension AxUiElementMock {
         }
         return subrole == kAXStandardWindowSubrole ||
             subrole == kAXDialogSubrole || // macOS native file picker ("Open..." menu) (kAXDialogSubrole value)
-            subrole == kAXFloatingWindowSubrole || // telegram image viewer
-            id == .finder && subrole == "Quick Look" // Finder preview (hit space) is a floating window
+            subrole == kAXFloatingWindowSubrole // telegram image viewer
     }
 
     /// nil if the kind depends on the window's level and the level is unknown: the window server tells the levels of the
@@ -212,7 +210,7 @@ nonisolated func kindNeedsWindowLevel(_ id: KnownBundleId?) -> Bool { usesWindow
 /// Slowly roll out windowLevel for applications for which we have the appropriate dumps
 nonisolated private func usesWindowLevel(_ id: KnownBundleId?) -> Bool {
     switch id {
-        case ._1password, .slack, .chrome, .braveBrowser, .screenstudio, .cleanshotx, .iterm2, .outlook, .codex, .wisprFlow: true
+        case ._1password, .slack, .chrome, .braveBrowser, .screenstudio, .cleanshotx, .iterm2, .outlook, .codex, .wisprFlow, .finder: true
         case let id?: id.isFirefox
         case nil: false
     }
