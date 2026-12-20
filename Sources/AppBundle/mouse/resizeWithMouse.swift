@@ -18,6 +18,12 @@ func resizeWithMouse(_ window: Window) async throws {
     resetClosedWindowsCache()
     guard case .tiling(let parent) = window.placement else { return } // Nothing to do for floating, or unconventional windows
     guard let rect = try await world.platform.observedRect(window.windowId) else { return }
+    applyTiledResize(window, parent: parent, rect: rect)
+}
+
+/// Mouse-up clears the drag state. Check the button after the frame read and update that state synchronously.
+private func applyTiledResize(_ window: Window, parent: TilingContainer, rect: Rect) {
+    guard world.platform.isLeftMouseDown else { return }
     if window.parent !== parent { return } // The window closed or moved at the suspension point above
     guard let lastAppliedLayoutRect = window.lastAppliedLayoutPhysicalRect else { return }
     let (lParent, lOwnIndex) = window.closestParent(hasChildrenIn: .left, layout: .tiles) ?? (nil, nil)

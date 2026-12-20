@@ -7,6 +7,34 @@ import Testing
 @Suite(.aeroSpaceGlobalState)
 struct ResizeWithMouseTest {
     @Test
+    func releasingDuringTheFrameReadEndsTheResize() async throws {
+        await layOutTwoTiles()
+        fake.isLeftMouseDown = true
+        testWindow(1).rect = rect(0, 0, 1060, 1079)
+        fake.onRead = { event in
+            if event == .observedRect(1) {
+                fake.isLeftMouseDown = false
+                resetManipulatedWithMouseIfPossible()
+            }
+        }
+        try await resizeWithMouse(testWindow(1))
+        #expect(!fake.isLeftMouseDown)
+        expectEqual(world.mouseManipulatedWindowId, nil)
+        expectEqual(describeTree(weights: true), "h_tiles(*1:960 2:960)")
+    }
+
+    @Test
+    func aLateTiledMoveAfterMouseUpDoesNotSwapOrSkipTheTile() async throws {
+        await layOutTwoTiles()
+        fake.mouseLocation = CGPoint(x: 1500, y: 500)
+        fake.isLeftMouseDown = false
+        try await moveWithMouse(testWindow(1))
+        expectEqual(world.mouseManipulatedWindowId, nil)
+        expectEqual(describeTree(), "h_tiles(*1 2)")
+        expectEqual(testWindow(1).lastAppliedLayoutPhysicalRect, rect(0, 0, 960, 1079))
+    }
+
+    @Test
     func resizingATileWithTheMouseChangesTheWeightsUntilTheMouseUp() async throws {
         await layOutTwoTiles()
 

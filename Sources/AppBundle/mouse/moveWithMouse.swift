@@ -40,6 +40,8 @@ func dropDraggedFloatingWindow() -> Window? {
 }
 
 private func moveTilingWindow(_ window: Window) {
+    // The light session can resume after mouse-up. Don't start another drag from this late event.
+    guard world.platform.isLeftMouseDown else { return }
     world.mouseManipulatedWindowId = window.windowId
     window.lastAppliedLayoutPhysicalRect = nil
     let mouseLocation = world.platform.mouseLocation
