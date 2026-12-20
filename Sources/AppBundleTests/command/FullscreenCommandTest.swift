@@ -70,6 +70,24 @@ struct FullscreenCommandTest {
         expectEqual(describeTree(), after)
     }
 
+    @Test
+    func exitingFullscreenRetriesAnUnknownKindOnTheNextRefresh() async {
+        setUpTree("h_tiles(2) macos_fullscreen(*1)")
+        let window = testWindow(1)
+        window.layoutReason = .macos(prevParentKind: .macosPopup)
+        window.isMacosFullscreenForTest = true
+        fake.focused = 1
+        fake.windows[1]?.kind = nil // The classification timed out
+        expectEqual(await runCmd("macos-native-fullscreen off"), .ok)
+        expectEqual(window.layoutReason, .macos(prevParentKind: .macosPopup))
+        expectEqual(describeTree(), "h_tiles(2) macos_fullscreen(*1)")
+
+        fake.windows[1]?.kind = .dialog
+        await Reconcile.heavy(.ax("test"))
+        expectEqual(window.layoutReason, .standard)
+        expectEqual(describeTree(), "h_tiles(2) floating(*1)")
+    }
+
     /// On, then off: the window goes back to the kind of container that it left, also if a heavy refresh saw it fullscreen
     /// in between (RB-148: a floating window became a tile)
     @Test(arguments: [

@@ -512,8 +512,8 @@ final class LivePlatform: Platform {
                 activationPolicy: activationPolicy.prettyDescription,
                 execUrl: execUrl,
                 bundleUrl: bundleUrl,
-                isDialog: window.isDialogHeuristic(classifier.appId),
-                isWindow: window.isWindowHeuristic(axApp: axApp.element, classifier.appId, activationPolicy, windowLevel),
+                isDialog: try? window.isDialogHeuristic(classifier.appId),
+                isWindow: try? window.isWindowHeuristic(axApp: axApp.element, classifier.appId, activationPolicy, windowLevel),
             )
         }
     }

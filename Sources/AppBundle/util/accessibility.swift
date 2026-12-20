@@ -110,11 +110,8 @@ nonisolated enum Ax {
         key: kAXWindowsAttribute,
         getter: { ($0 as? NSArray)?.compactMap { axUiElementOrNil($0 as AnyObject) } ?? [] },
     )
-    static let focusedWindowAttr: ReadableAttrImpl<WindowIdAndAxUiElementMock> = ReadableAttrImpl(
-        key: kAXFocusedWindowAttribute,
-        getter: { axWindowOrNil($0).map { ($0.windowId, $0.ax) } },
-    )
-    /// ``focusedWindowAttr`` without the window id
+    /// Classification reads the element and its window ID separately so either call can report a timeout
+    static let focusedWindowAttr = readableAxUiElementMock(kAXFocusedWindowAttribute)
     static let focusedWindowElementAttr = readableAxUiElement(kAXFocusedWindowAttribute)
     static let closeButtonAttr = readableAxUiElementMock(kAXCloseButtonAttribute)
     // Note! fullscreen is not the same as "zoom" (green plus)
@@ -133,7 +130,6 @@ nonisolated private func axUiElementOrNil(_ object: AnyObject) -> AXUIElement? {
 }
 
 typealias WindowIdAndAxUiElement = (windowId: UInt32, ax: AXUIElement)
-typealias WindowIdAndAxUiElementMock = (windowId: UInt32, ax: any AxUiElementMock)
 
 nonisolated private func axWindowOrNil(_ object: AnyObject) -> WindowIdAndAxUiElement? {
     guard let potentialWindow = axUiElementOrNil(object) else { return nil }

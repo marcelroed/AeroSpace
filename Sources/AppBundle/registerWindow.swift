@@ -53,7 +53,7 @@ func windowServerOwner(of id: WindowId, _ parents: [WindowId: WindowId]) -> Wind
 extension Window {
     /// Reads the window's kind, then moves the window to the slot of its kind on `workspace`
     func relayoutWindow(on workspace: Workspace) async {
-        let kind: AxUiElementWindowType = await world.platform.kind(windowId) ?? .window
+        guard let kind = await world.platform.kind(windowId) else { return }
         // The window or the workspace may be gone after the suspension point above. The overload checks
         relayoutWindow(on: workspace, as: kind)
     }
