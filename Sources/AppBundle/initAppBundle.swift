@@ -6,6 +6,9 @@ import Synchronization
 /// Set first thing by ``initAppBundle()``. A test process never sets it
 private(set) var isAeroSpaceApp = false
 
+// periphery:ignore - keeps the activity token alive for the lifetime of AeroSpace
+private var latencyCriticalActivity: NSObjectProtocol? = nil
+
 /// An effect on the user's session that doesn't go through ``Platform`` (the live platform itself, the hotkeys, the panels,
 /// ...) checks this first: in a test, it dies instead of acting
 func checkIsAeroSpaceApp(_ effect: @autoclosure () -> String) {
@@ -15,6 +18,11 @@ func checkIsAeroSpaceApp(_ effect: @autoclosure () -> String) {
 /// Called from `AeroSpaceApp.init`, before SwiftUI builds the scenes. Returns the models that the scenes show
 public func initAppBundle() -> Ui {
     isAeroSpaceApp = true
+    // Prevent App Nap, timer coalescing and QoS throttling so workspace switches stay fast under heavy CPU load
+    latencyCriticalActivity = ProcessInfo.processInfo.beginActivity(
+        options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+        reason: "Low-latency window management",
+    )
     // First: `--help`, `--version` and bad args exit here, and the menu bar model (`world.ui`) reads `--config-path`
     let args = parseServerArgs(Array(CommandLine.arguments.dropFirst()))
     parsedServerArgs.withLock { $0 = args }

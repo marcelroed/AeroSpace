@@ -43,6 +43,7 @@ nonisolated final class AxThreadExecutor: SerialExecutor, @unchecked Sendable {
             CFRunLoopSourceInvalidate(source)
         }
         thread.name = threadName
+        thread.qualityOfService = .userInteractive
         thread.start()
         isReady.wait()
     }

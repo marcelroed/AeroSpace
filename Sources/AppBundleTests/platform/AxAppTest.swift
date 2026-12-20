@@ -383,6 +383,13 @@ struct AxAppTest {
     }
 
     @Test
+    func axAppThreadsRunAtUserInteractiveQos() async {
+        let app = AxApp(pid: 0, threadName: "AxAppQosTest")
+        let qos = await app.run { _ in Thread.current.qualityOfService }
+        expectEqual(qos, .userInteractive)
+    }
+
+    @Test
     func failedRegistrationsBackOffFrom1To60Seconds() { // RB-113
         let backoffs = RegistrationBackoffs(observing: NotificationCenter())
         let failedAt: ContinuousClock.Instant = .now

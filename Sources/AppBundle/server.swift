@@ -10,11 +10,11 @@ func startUnixSocketServer() {
     listener.newConnectionHandler = { connection in
         Task.startUnstructured {
             defer { connection.cancel() }
-            connection.start(queue: .global())
+            connection.start(queue: .global(qos: .userInteractive))
             await serve(connection)
         }
     }
-    listener.start(queue: .global())
+    listener.start(queue: .global(qos: .userInteractive))
 }
 
 /// nonisolated: the termination handler blocks the main thread until it finishes
