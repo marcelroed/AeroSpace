@@ -569,10 +569,11 @@ nonisolated func axObserverCallback(
 
 /// The window's position and size in one AX call. An app that can't answer both at once gets a read of each
 nonisolated private func axRect(_ window: AXUIElement) -> Rect? {
-    let (error, values) = window.getMultiple([Ax.topLeftCornerAttr.key, Ax.sizeAttr.key])
+    let (error, values) = window.getMultiple([Ax.topLeftCornerAttr.key, Ax.sizeAttr.key], stopOnError: true)
     let topLeft: CGPoint?
     let size: CGSize?
-    if error == .success, let values, values.count == 2 {
+    if error == .success {
+        guard let values, values.count == 2 else { return nil } // A stopped batch has no complete frame
         // A failed attribute comes back as an AXValue error, which the getters map to nil
         (topLeft, size) = (Ax.topLeftCornerAttr.getter(values[0]), Ax.sizeAttr.getter(values[1]))
     } else if error == .cannotComplete || error == .invalidUIElement {

@@ -180,10 +180,10 @@ nonisolated extension AXUIElement {
     }
 
     /// One IPC for several attributes. A failed attribute comes back as an AXValue error
-    func getMultiple(_ keys: [String]) -> (AXError, [AnyObject]?) {
+    func getMultiple(_ keys: [String], stopOnError: Bool = false) -> (AXError, [AnyObject]?) {
         countAxCall("getMultiple \(keys.joined(separator: ","))")
         var raw: CFArray?
-        let error = unsafe AXUIElementCopyMultipleAttributeValues(self, keys as CFArray, [], &raw)
+        let error = unsafe AXUIElementCopyMultipleAttributeValues(self, keys as CFArray, stopOnError ? .stopOnError : [], &raw)
         return (error, raw as? [AnyObject])
     }
 }
