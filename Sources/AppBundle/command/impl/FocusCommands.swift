@@ -220,7 +220,7 @@ extension Workspace {
     }
 }
 
-/// A floating window and the tiling window under its center, with their centers as AX reports them
+/// A floating window's AX center and the center of the tile under it in the virtual layout
 private struct FloatingWindowCenter {
     let window: Window
     let center: CGPoint
@@ -240,7 +240,14 @@ private func floatingWindowCenters(_ workspace: Workspace) async -> [FloatingWin
             result.append(FloatingWindowCenter(window: window, center: center, tilingWindowUnderCenter: nil))
             continue
         }
-        guard let tilingCenter = await world.platform.rect(tilingWindow.windowId)?.center else { continue }
+        // Use the same geometry as the hit test. An accordion can have a most recent child before its first layout.
+        let tilingCenter: CGPoint
+        if let center = tilingWindow.lastAppliedLayoutVirtualRect?.center {
+            tilingCenter = center
+        } else {
+            guard let center = await world.platform.rect(tilingWindow.windowId)?.center else { continue }
+            tilingCenter = center
+        }
         result.append(FloatingWindowCenter(window: window, center: center, tilingWindowUnderCenter: (tilingWindow, tilingCenter)))
     }
     return result
