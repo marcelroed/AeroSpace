@@ -23,6 +23,11 @@ nonisolated enum Placement: Equatable, Sendable {
     /// takes it along when it unparks (an AppKit child window), or its app places it again (Chromium)
     case unparkPopup(WindowId)
 
+    var parkTarget: ParkTarget? {
+        if case .park(_, let target) = self { return target }
+        return nil
+    }
+
     var windowId: WindowId {
         switch self {
             case .frame(let id, _, _), .floating(let id, _), .park(let id, _), .leave(let id), .unparkPopup(let id): id
