@@ -55,7 +55,7 @@ private func checkAxDump(_ file: URL) throws {
         "\(file.path()):0:0: AxUiElementWindowType doesn't match",
     )
     expectEqual(
-        json.isDialogHeuristic(appBundleId, windowLevel),
+        json.isDialogHeuristic(appBundleId),
         expectedIsDialogHeuristic,
         "\(file.path()):0:0: AxUiElementWindowType_isDialogHeuristic doesn't match",
     )
