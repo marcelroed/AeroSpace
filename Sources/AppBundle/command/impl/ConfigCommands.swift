@@ -154,6 +154,8 @@ func reloadConfig(args: ReloadConfigCommand = ReloadConfigCommand(), forceConfig
         applyConfig(newConfig, url: url)
     }
     if !args.dryRun {
+        // Keep the failure visible after the diagnostics window closes. A dry run doesn't change the active config.
+        world.ui.trayMenuModel.lastConfigReloadFailed = !errors.isEmpty
         // Re-arm even if the reload failed. The watcher follows the file, not the path, and an atomic save replaces the file
         syncConfigFileWatcher()
     }

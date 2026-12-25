@@ -47,6 +47,7 @@ func restoreClosedWindowsCacheIfNeeded(newWindows: [Window]) -> Set<WindowId> {
     let cached = newWindows.map(\.windowId).filter(world.closedWindowsCache.windowIds.contains).toSet()
     if cached.isEmpty { return [] }
     let topLeftCornerToMonitor = Dictionary(grouping: world.monitors.all, by: { $0.rect.topLeftCorner })
+    var recency: [(node: TreeNode, stamp: UInt64)] = []
 
     for frozenWorkspace in world.closedWindowsCache.workspaces {
         let workspace = Workspace.get(byName: frozenWorkspace.name)
@@ -54,18 +55,27 @@ func restoreClosedWindowsCacheIfNeeded(newWindows: [Window]) -> Set<WindowId> {
             .singleOrNil()?
             .setActiveWorkspace(workspace)
         for frozenWindow in frozenWorkspace.floatingWindows {
-            Window.get(byId: frozenWindow.id)?.move(to: workspace.containerCreatingIfNeeded(.floating))
+            guard let window = Window.get(byId: frozenWindow.id) else { continue }
+            window.move(to: workspace.containerCreatingIfNeeded(.floating))
+            recency.append((window, frozenWindow.mruStamp))
         }
         let prevRoot = workspace.existingRootTilingContainer // Save prevRoot into a variable to avoid it being garbage collected earlier than needed
         let potentialOrphans = prevRoot?.allLeafWindowsRecursive ?? []
         prevRoot?.destroy()
         if let frozenRoot = frozenWorkspace.rootTilingNode {
-            restoreTreeRecursive(frozenContainer: frozenRoot, parent: workspace, index: nil)
+            restoreTreeRecursive(frozenContainer: frozenRoot, parent: workspace, recency: &recency)
         }
         let restoredWindows = workspace.tilingWindows.toSet()
         for window in potentialOrphans where !restoredWindows.contains(window) {
             window.relayoutWindow(on: workspace, as: .window)
         }
+    }
+
+    // Every bind (including an orphan's relayout) made its window most recent. Replay the original order across
+    // workspaces, since the order of an app's windows also determines where its next dialog opens. A container
+    // can be more recent than all its remaining children if its most recent window closed before the snapshot
+    for (node, _) in recency.sorted(by: { $0.stamp < $1.stamp }) {
+        node.markAsMostRecentChild()
     }
 
     for monitor in world.closedWindowsCache.monitors {
@@ -76,27 +86,26 @@ func restoreClosedWindowsCacheIfNeeded(newWindows: [Window]) -> Set<WindowId> {
     return cached
 }
 
-@discardableResult
-private func restoreTreeRecursive(frozenContainer: FrozenContainer, parent: TreeNode, index: Int?) -> Bool {
+private func restoreTreeRecursive(frozenContainer: FrozenContainer, parent: TreeNode, recency: inout [(node: TreeNode, stamp: UInt64)]) {
     let container = TilingContainer(
         parent: parent,
         weight: frozenContainer.weight,
         frozenContainer.orientation,
         frozenContainer.layout,
-        index: index,
     )
+    recency.append((container, frozenContainer.mruStamp))
 
-    for (index, child) in frozenContainer.children.enumerated() {
+    // Append in tree order. A window that hasn't come back yet leaves no hole in the child indices
+    for child in frozenContainer.children {
         switch child {
             case .window(let w):
-                // Stop the loop if can't find the window, because otherwise all the subsequent windows will have incorrect index
-                guard let window = Window.get(byId: w.id) else { return false }
-                window.move(to: container, at: index, weight: .value(w.weight))
+                guard let window = Window.get(byId: w.id) else { continue }
+                window.move(to: container, weight: .value(w.weight))
+                recency.append((window, w.mruStamp))
             case .container(let c):
-                if !restoreTreeRecursive(frozenContainer: c, parent: container, index: index) { return false }
+                restoreTreeRecursive(frozenContainer: c, parent: container, recency: &recency)
         }
     }
-    return true
 }
 
 // Consider the following case:

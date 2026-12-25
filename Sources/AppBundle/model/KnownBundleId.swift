@@ -17,6 +17,7 @@ nonisolated enum KnownBundleId: String {
     case outlook = "com.microsoft.Outlook"
     case photoBooth = "com.apple.PhotoBooth"
     case qutebrowser = "org.qutebrowser.qutebrowser"
+    case rex = "com.superlogical.rex"
     case screenstudio = "com.timpler.screenstudio"
     case slack = "com.tinyspeck.slackmacgap"
     case steam = "com.valvesoftware.steam.helper"

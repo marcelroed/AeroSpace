@@ -73,7 +73,8 @@ func enterMacOsNativeUnconventionalState(window: Window, container: Container) {
 
 /// The commands' variant: reads the kind if the macOS state hid it
 func exitMacOsNativeUnconventionalState(window: Window, prevParentKind: ContainerKind, workspace: Workspace) async {
-    let kind: AxUiElementWindowType = prevParentKind.hidesKind ? await world.platform.kind(window.windowId) ?? .window : .window
+    let kind: AxUiElementWindowType? = prevParentKind.hidesKind ? await world.platform.kind(window.windowId) : .window
+    guard let kind else { return } // Keep the previous state so normalization can retry
     // The window may have closed or moved, and the workspace may be gone, at the suspension point above
     guard window.isAlive, workspace.isAlive, window.layoutReason == .macos(prevParentKind: prevParentKind) else { return }
     exitMacOsNativeUnconventionalState(window: window, prevParentKind: prevParentKind, workspace: workspace, kind: kind)

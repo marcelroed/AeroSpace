@@ -1,9 +1,21 @@
 @testable import AppBundle
+import AppKit
 import Common
 import Testing
 
 @Suite(.aeroSpaceGlobalState)
 struct SecureInputPanelTest {
+    @Test
+    func reportsOnlyAValidSecureInputOwnerOnTheConsole() {
+        let key = "kCGSSessionSecureInputPID"
+        let other: [String: Any] = [kCGSessionOnConsoleKey: false, key: 123]
+        expectEqual(secureInputOwnerPid(in: [other, [kCGSessionOnConsoleKey: true, key: 456]]), 456)
+        for value in [0, -1, Int.max] {
+            expectEqual(secureInputOwnerPid(in: [other, [kCGSessionOnConsoleKey: true, key: value]]), nil)
+        }
+        expectEqual(secureInputOwnerPid(in: [other]), nil)
+    }
+
     /// The panel tells the user that the hotkeys don't work. Only its need is tested: a test creates no panel
     @Test
     func thePanelIsNeededWhileSecureInputBlocksTheActiveModesBindings() {

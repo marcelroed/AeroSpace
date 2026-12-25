@@ -438,7 +438,8 @@ The intended workflow of using AeroSpace workspaces is to have two macOS desktop
   Otherwise macOS slides to the last desktop when an app whose windows are all hidden activates (e.g. on `cmd + tab`).
   AeroSpace then follows: it treats that desktop as the shown one, and moves the other windows accordingly.
 * A click on Finder in the Dock still slides to the last desktop when all Finder windows are hidden. AeroSpace follows, as above.
-* It needs macOS 26.4 or later, and it doesn't work with `Displays have separate Spaces` and more than one monitor.
+* macOS moves the windows of an app only all together. If one window of an app shows, the app's windows on the other workspaces hide in a screen corner instead.
+* It doesn't work with `Displays have separate Spaces` and more than one monitor.
   It uses a private macOS API: a macOS update may break it.
 
 [NOTE]

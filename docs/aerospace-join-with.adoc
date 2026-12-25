@@ -19,6 +19,9 @@ aerospace join-with [-h|--help] [--window-id <window-id>] (left|down|up|right)
 // tag::body[]
 {manpurpose}
 
+If the neighbor is a window, `join-with` puts both windows in a new container with the opposite orientation.
+If the neighbor is a container, `join-with` moves the focused window into it using the same placement rules as xref:commands.adoc#move[move].
+
 // =========================================================== Examples
 include::util/conditional-examples-header.adoc[]
 

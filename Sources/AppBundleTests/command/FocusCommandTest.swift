@@ -193,9 +193,11 @@ struct FocusCommandTest {
         testWindow(3).rect = rect(1400, 400, 200, 200) // The center is to the right of window 2's center
         testWindow(4).rect = rect(1200, 400, 200, 200) // The center is to the left of window 2's center
 
+        fake.resetCalls()
         var output = await runCmd("focus left")
         expectEqual(output, .ok)
         expectEqual(describeTree(), "h_tiles(1 *2) floating(3 4)")
+        expectEqual(fake.calls(of: .rect), [.rect(3), .rect(4)])
 
         #expect(testWindow(4).focusWindow())
         output = await runCmd("focus left")

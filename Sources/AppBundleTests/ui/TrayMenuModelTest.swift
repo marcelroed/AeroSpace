@@ -7,6 +7,17 @@ import Testing
 
 @Suite(.aeroSpaceGlobalState)
 struct TrayMenuModelTest {
+    @Test
+    func requestingPermissionWakesThePoll() {
+        let model = TrayMenuModel()
+        model.axPermissionStatus = .waiting
+        let poll = Task.startUnstructured { try? await Task.sleep(for: .seconds(1)) }
+        defer { poll.cancel() }
+        model.axPermissionPoll = poll
+        model.axPermissionStatus = .waitingWithPrompt
+        #expect(poll.isCancelled)
+    }
+
     nonisolated enum TrayTree: Sendable {
         /// Only the empty focused workspace
         case empty
@@ -112,6 +123,7 @@ struct TrayMenuModelTest {
         expectNotifies(\.isEnabled, !model.isEnabled, "isEnabled")
         expectNotifies(\.workspaces, [WorkspaceViewModel(name: "changed", appsOrMonitor: "", isFocused: true, isEffectivelyEmpty: true, isVisible: true, hasFullscreenWindows: false)], "workspaces")
         expectNotifies(\.sponsorshipMessage, model.sponsorshipMessage + " changed", "sponsorshipMessage")
+        expectNotifies(\.lastConfigReloadFailed, true, "lastConfigReloadFailed")
         expectNotifies(\.axPermissionStatus, model.axPermissionStatus == .granted ? .waiting : .granted, "axPermissionStatus")
         expectNotifies(\.appearanceTheme, model.appearanceTheme == .dark ? .light : .dark, "appearanceTheme")
         expectNotifies(\.textEditorToOpenConfig, URL(filePath: "/changed"), "textEditorToOpenConfig")
@@ -211,6 +223,7 @@ private func notifiedProperties(_ change: () -> Void) -> Set<String> {
         "isEnabled": { _ = model.isEnabled },
         "workspaces": { _ = model.workspaces },
         "sponsorshipMessage": { _ = model.sponsorshipMessage },
+        "lastConfigReloadFailed": { _ = model.lastConfigReloadFailed },
         "axPermissionStatus": { _ = model.axPermissionStatus },
         "appearanceTheme": { _ = model.appearanceTheme },
         "textEditorToOpenConfig": { _ = model.textEditorToOpenConfig },

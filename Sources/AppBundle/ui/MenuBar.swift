@@ -39,7 +39,7 @@ private struct MenuBarMenu: View {
             openConfigButton(editorName: viewModel.textEditorToOpenConfig.lastPathComponent)
             reloadConfigButton(viewModel)
         } else {
-            Button("AeroSpace requires accessibility permission to move windows") {
+            Button("\(aeroSpaceAppName) needs permission to move windows") {
                 viewModel.axPermissionStatus = .waitingWithPrompt
             }
         }
@@ -191,4 +191,23 @@ func getTextEditorToOpenConfig() -> URL {
     // Blacklist Xcode. It is too heavy to open plain text files
     if let editor = NSWorkspace.shared.urlForApplication(toOpen: config), editor.lastPathComponent != "Xcode.app" { return editor }
     return URL(filePath: "/System/Applications/TextEdit.app")
+}
+
+/// macOS shows no prompt of its own
+func showAccessibilityPermissionPrompt() {
+    let alert = NSAlert()
+    alert.messageText = "\(aeroSpaceAppName) needs permission to move windows"
+    alert.informativeText = """
+        Enable \(aeroSpaceAppName) in System Settings under System & App Protection Override. This grants control of other apps on your Mac.
+
+        If an older copy is already listed, remove it and add this copy from \(Bundle.main.bundlePath).
+        """
+    alert.addButton(withTitle: "Open System Settings")
+    alert.addButton(withTitle: "Close")
+    NSApp.activate()
+    if alert.runModal() == .alertFirstButtonReturn,
+       let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+    {
+        NSWorkspace.shared.open(url)
+    }
 }

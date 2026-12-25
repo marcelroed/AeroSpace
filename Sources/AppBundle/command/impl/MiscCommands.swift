@@ -109,8 +109,13 @@ func dumpWindowDebugInfo(_ window: Window, _ info: WindowDebugInfo) async -> Str
     result["Aero.App.nsApp.appBundlePath"] = .stringOrNull(info.bundleUrl)
     result["Aero.AXApp"] = .dict(info.axApp)
 
-    result["Aero.AxUiElementWindowType"] = .string(AxUiElementWindowType.new(isWindow: info.isWindow, isDialog: { info.isDialog }).rawValue)
-    result["Aero.AxUiElementWindowType_isDialogHeuristic"] = .bool(info.isDialog)
+    if let isWindow = info.isWindow, let isDialog = info.isDialog {
+        result["Aero.AxUiElementWindowType"] = .string(AxUiElementWindowType.new(isWindow: isWindow, isDialog: { isDialog }).rawValue)
+        result["Aero.AxUiElementWindowType_isDialogHeuristic"] = .bool(isDialog)
+    } else {
+        result["Aero.AxUiElementWindowType"] = .string("timeout")
+        result["Aero.AxUiElementWindowType_isDialogHeuristic"] = .string("timeout")
+    }
     result["Aero.axCallCounts"] = .dict(OrderedJson.JsonDict(uniqueKeysWithValues: world.platform.counters.sorted { $0.key < $1.key }.map { ($0.key, .int($0.value)) }))
 
     var matchingCallbacks: [OrderedJson] = []

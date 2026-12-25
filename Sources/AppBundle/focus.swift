@@ -170,10 +170,7 @@ extension Workspace {
 
     /// The workspace with its most recent window. Never a window of a hidden app: the native focus would unhide the app
     func toLiveFocus() -> LiveFocus {
-        // No most recent window: e.g. the floating container is the most recent child, and its only window closed
-        let window = mostRecentShownWindow ?? shownChildren.compactMap(\.anyLeafWindowRecursive).first
-        // The window is on this workspace, so it has a workspace placement. No window: the workspace is empty
-        return window?.toLiveFocusOrNil() ?? LiveFocus(workspace: self, windowAndPlacement: nil)
+        mostRecentShownWindow?.toLiveFocusOrNil() ?? LiveFocus(workspace: self, windowAndPlacement: nil)
     }
 }
 

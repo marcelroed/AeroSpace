@@ -41,7 +41,7 @@ protocol Platform: AnyObject, Sendable {
     /// doesn't answer by its deadline (see ``ListingDeadlines``) is `.noAnswer`, unless `waitingForEveryApp`
     func listWindows(waitingForEveryApp: Bool) async throws(CancellationError) -> [AppWindows]
     /// The kind and the frame of each window, keyed by its app: the app of a new window is known only from the listing. A
-    /// window that is gone is missing, and so is an off-screen window whose kind depends on its level (see
+    /// window whose AX read timed out or that is gone is missing, and so is an off-screen window whose kind depends on its level (see
     /// ``AxUiElementMock/getWindowType(axApp:_:_:_:)``): a later refresh classifies it
     func classify(_ windows: [AppInfo: [WindowId]]) async throws(CancellationError) -> [WindowId: DetectedWindow]
     /// A window that is gone is missing
@@ -180,6 +180,7 @@ nonisolated struct WindowDebugInfo: Sendable {
     let activationPolicy: String
     let execUrl: String?
     let bundleUrl: String?
-    let isDialog: Bool
-    let isWindow: Bool
+    /// A timeout in either heuristic leaves the classification unknown
+    let isDialog: Bool?
+    let isWindow: Bool?
 }

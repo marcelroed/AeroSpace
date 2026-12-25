@@ -25,6 +25,7 @@ struct ReloadConfigCommandTest {
         defer { world.ui.messageModel.message = nil }
 
         let result = reloadConfig(args: ReloadConfigCommand(noGui: noGui, dryRun: true), forceConfigUrl: url)
+        #expect(!world.ui.trayMenuModel.lastConfigReloadFailed)
         expectEqual(result.isOk, isOk)
         expectEqual(result.stdout, stdout)
         expectEqual(world.ui.messageModel.message?.body, message?.replacing("CONFIG", with: url.path))

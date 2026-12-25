@@ -4,26 +4,45 @@ import PrivateApi
 import Synchronization
 
 func waitForAccessibilityPermission_nonCancellable() async {
-    let options = [axTrustedCheckOptionPrompt: true]
+    checkIsAeroSpaceApp("Check Accessibility permission")
+    let model = world.ui.trayMenuModel
+    let promptOptions = axTrustedCheckOptions(prompt: true) as CFDictionary
+    let pollOptions = axTrustedCheckOptions(prompt: false) as CFDictionary
     while true {
-        let model = world.ui.trayMenuModel
-        let status = model.axPermissionStatus == .waitingWithPrompt
-            ? AXIsProcessTrustedWithOptions(options as CFDictionary)
-            : AXIsProcessTrusted()
-        if status {
+        let prompt = model.axPermissionStatus == .waitingWithPrompt
+        if AXIsProcessTrustedWithOptions(prompt ? promptOptions : pollOptions) {
             model.axPermissionStatus = .granted
-            break
-        }
-        if model.axPermissionStatus == .waitingWithPrompt {
-            resetAccessibility() // Because macOS doesn't reset it for us when the app signature changes...
+            return
         }
         model.axPermissionStatus = .waiting
-        try? await Task.sleep(for: .seconds(1))
+        if prompt {
+            await resetAccessibility()
+            showAccessibilityPermissionPrompt()
+        }
+        if model.axPermissionStatus != .waiting { continue }
+        let poll = Task.startUnstructured { try? await Task.sleep(for: .seconds(1)) }
+        model.axPermissionPoll = poll
+        await poll.value
+        model.axPermissionPoll = nil
     }
 }
 
-private func resetAccessibility() {
-    _ = try? Process.run(URL(filePath: "/usr/bin/tccutil"), arguments: ["reset", "Accessibility", aeroSpaceAppId])
+func axTrustedCheckOptions(prompt: Bool) -> [String: Any] {
+    [
+        axTrustedCheckOptionPrompt: prompt,
+        kAXTrustedCheckOptionTargetBundleIdentifier as String: kAXTrustedCheckTargetAllApplications as String,
+    ]
+}
+
+/// A stale grant can still refer to an old signing certificate. Finish resetting before the user grants access again.
+private func resetAccessibility() async {
+    await withCheckedContinuation { continuation in
+        Thread.detachNewThread {
+            let process = try? Process.run(URL(filePath: "/usr/bin/tccutil"), arguments: ["reset", "Accessibility", aeroSpaceAppId])
+            process?.waitUntilExit()
+            continuation.resume()
+        }
+    }
 }
 
 // The AX attributes are read and written on the AX app threads
@@ -110,11 +129,8 @@ nonisolated enum Ax {
         key: kAXWindowsAttribute,
         getter: { ($0 as? NSArray)?.compactMap { axUiElementOrNil($0 as AnyObject) } ?? [] },
     )
-    static let focusedWindowAttr: ReadableAttrImpl<WindowIdAndAxUiElementMock> = ReadableAttrImpl(
-        key: kAXFocusedWindowAttribute,
-        getter: { axWindowOrNil($0).map { ($0.windowId, $0.ax) } },
-    )
-    /// ``focusedWindowAttr`` without the window id
+    /// Classification reads the element and its window ID separately so either call can report a timeout
+    static let focusedWindowAttr = readableAxUiElementMock(kAXFocusedWindowAttribute)
     static let focusedWindowElementAttr = readableAxUiElement(kAXFocusedWindowAttribute)
     static let closeButtonAttr = readableAxUiElementMock(kAXCloseButtonAttribute)
     // Note! fullscreen is not the same as "zoom" (green plus)
@@ -133,7 +149,6 @@ nonisolated private func axUiElementOrNil(_ object: AnyObject) -> AXUIElement? {
 }
 
 typealias WindowIdAndAxUiElement = (windowId: UInt32, ax: AXUIElement)
-typealias WindowIdAndAxUiElementMock = (windowId: UInt32, ax: any AxUiElementMock)
 
 nonisolated private func axWindowOrNil(_ object: AnyObject) -> WindowIdAndAxUiElement? {
     guard let potentialWindow = axUiElementOrNil(object) else { return nil }
@@ -184,10 +199,10 @@ nonisolated extension AXUIElement {
     }
 
     /// One IPC for several attributes. A failed attribute comes back as an AXValue error
-    func getMultiple(_ keys: [String]) -> (AXError, [AnyObject]?) {
+    func getMultiple(_ keys: [String], stopOnError: Bool = false) -> (AXError, [AnyObject]?) {
         countAxCall("getMultiple \(keys.joined(separator: ","))")
         var raw: CFArray?
-        let error = unsafe AXUIElementCopyMultipleAttributeValues(self, keys as CFArray, [], &raw)
+        let error = unsafe AXUIElementCopyMultipleAttributeValues(self, keys as CFArray, stopOnError ? .stopOnError : [], &raw)
         return (error, raw as? [AnyObject])
     }
 }

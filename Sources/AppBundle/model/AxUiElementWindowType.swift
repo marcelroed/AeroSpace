@@ -6,19 +6,31 @@ nonisolated enum AxUiElementWindowType: String {
     /// Not even a real window
     case popup
 
-    static func new(isWindow: Bool, isDialog: () -> Bool) -> AxUiElementWindowType {
-        switch true {
-            case !isWindow: .popup
-            case isDialog(): .dialog
-            default: .window
-        }
+    static func new(isWindow: Bool, isDialog: () throws -> Bool) rethrows -> AxUiElementWindowType {
+        if !isWindow { return .popup }
+        return try isDialog() ? .dialog : .window
     }
 }
 
+/// Missing attributes are evidence for the heuristics. A busy app that timed out tells us nothing.
+nonisolated private struct AxClassificationTimeout: Error {}
+
 // Covered by tests in ./axDumps in the repo root
 nonisolated extension AxUiElementMock {
+    private func read<Attr: ReadableAttr>(_ attr: Attr) throws(AxClassificationTimeout) -> Attr.T? {
+        let (error, value) = getWithError(attr)
+        if error == .cannotComplete { throw AxClassificationTimeout() }
+        return value
+    }
+
+    private func readWindowId() throws(AxClassificationTimeout) -> CGWindowID? {
+        let (error, id) = containingWindowIdWithError()
+        if error == .cannotComplete { throw AxClassificationTimeout() }
+        return id
+    }
+
     // 'isDialogHeuristic' function name is referenced in the guide
-    func isDialogHeuristic(_ id: KnownBundleId?) -> Bool {
+    func isDialogHeuristic(_ id: KnownBundleId?) throws -> Bool {
         // Note: a lot of windows don't have title on startup. So please don't rely on the title
 
         if id == .iphonesimulator {
@@ -33,20 +45,24 @@ nonisolated extension AxUiElementMock {
         // - macOS native file picker (IntelliJ -> "Open...") (kAXDialogSubrole value)
         //
         // Minimized windows or windows of a hidden app have subrole "AXDialog"
-        if get(Ax.subroleAttr) != kAXStandardWindowSubrole &&
+        if try read(Ax.subroleAttr) != kAXStandardWindowSubrole &&
             id != .qutebrowser // qutebrowser regular window has AXDialog subrole when decorations are disabled
         {
             return true
         }
         // Firefox: Picture in Picture window doesn't have minimize button.
         // todo. bug: when firefox shows non-native fullscreen, minimize button is disabled for all other non-fullscreen windows
-        if id?.isFirefox == true && get(Ax.minimizeButtonAttr)?.get(Ax.enabledAttr) != true {
+        if id?.isFirefox == true, try read(Ax.minimizeButtonAttr)?.read(Ax.enabledAttr) != true {
             return true
         }
         if id == .photoBooth { return true }
-        if id == .ghostty {
-            return get(Ax.fullscreenButtonAttr)?.get(Ax.enabledAttr) != true &&
-                get(Ax.closeButtonAttr)?.get(Ax.enabledAttr) == true
+        if id == .ghostty || id == .rex {
+            let fullscreen = try read(Ax.fullscreenButtonAttr)
+            // Rex terminals can disable both buttons when the toolbar moves. Settings has no fullscreen button,
+            // even when the theme import picker disables its close button.
+            if id == .rex && fullscreen == nil { return true }
+            return try fullscreen?.read(Ax.enabledAttr) != true &&
+                read(Ax.closeButtonAttr)?.read(Ax.enabledAttr) == true
         }
         // Heuristic: float windows without fullscreen button (such windows are not designed to be big)
         // - IntelliJ various dialogs (Rebase..., Edit commit message, Settings, Project structure)
@@ -60,7 +76,7 @@ nonisolated extension AxUiElementMock {
         // - Kap screen recorder https://github.com/wulkano/Kap
         // - flameshot? https://github.com/nikitabobko/AeroSpace/issues/112
         // - Drata Agent https://github.com/nikitabobko/AeroSpace/issues/134
-        if get(Ax.fullscreenButtonAttr)?.get(Ax.enabledAttr) != true &&
+        if try read(Ax.fullscreenButtonAttr)?.read(Ax.enabledAttr) != true &&
             id != .gimp && // Gimp doesn't show fullscreen button
 
             // "Drag out" a tab out of Chrome window. Technically, it shouldn't be necessary, but
@@ -94,7 +110,7 @@ nonisolated extension AxUiElementMock {
         _ id: KnownBundleId?,
         _ activationPolicy: NSApplication.ActivationPolicy,
         _ windowLevel: MacOsWindowLevel?,
-    ) -> Bool {
+    ) throws -> Bool {
         // E.g. 1Password's mini window and large type window: they're always on top. As popups, they stay where 1Password
         // puts them and show on every workspace
         if usesWindowLevel(id) && windowLevel != .normalWindow {
@@ -105,33 +121,31 @@ nonisolated extension AxUiElementMock {
         // Its position and size are managed by the Ghostty itself
         // https://github.com/nikitabobko/AeroSpace/issues/103
         // https://github.com/ghostty-org/ghostty/discussions/3512
-        if id == .ghostty && get(Ax.identifierAttr) == "com.mitchellh.ghostty.quickTerminal" {
+        if id == .ghostty, try read(Ax.identifierAttr) == "com.mitchellh.ghostty.quickTerminal" {
             return false
         }
 
-        lazy var fullscreenButton = get(Ax.fullscreenButtonAttr)
-
-        if id == .xcode && get(Ax.identifierAttr) == "open_quickly" {
+        if id == .xcode, try read(Ax.identifierAttr) == "open_quickly" {
             return false
         }
 
-        if id == .iterm2 && fullscreenButton == nil {
+        if id == .iterm2, try read(Ax.fullscreenButtonAttr) == nil {
             return false
         }
 
-        if activationPolicy == .accessory && get(Ax.closeButtonAttr) == nil && id != .steam {
+        if activationPolicy == .accessory, id != .steam, try read(Ax.closeButtonAttr) == nil {
             return false
         }
 
         // Emacs child frames (posframes, corfu completion popups, etc.)
         // These are transient UI elements that should not be managed as windows.
         // https://github.com/nikitabobko/AeroSpace/issues/776
-        if id == .emacs && get(Ax.subroleAttr) == kAXFloatingWindowSubrole {
+        if id == .emacs, try read(Ax.subroleAttr) == kAXFloatingWindowSubrole {
             return false
         }
 
         if id?.isFirefox != true {
-            return isWindowHeuristicOld(axApp: axApp, id)
+            return try isWindowHeuristicOld(axApp: axApp)
         }
 
         // Try to filter out incredibly weird popup like AXWindows without any buttons.
@@ -145,51 +159,47 @@ nonisolated extension AxUiElementMock {
         // Make sure that the following AXWindow remain windows:
         // - macOS native file picker ("Open..." menu) (subrole == kAXDialogSubrole)
         // - telegram image viewer (subrole == kAXFloatingWindowSubrole)
-        // - Finder preview (hit space) (subrole == "Quick Look")
         // - Firefox non-native video fullscreen (about:config -> full-screen-api.macos-native-full-screen -> false, subrole == AXUnknown)
-        return get(Ax.closeButtonAttr) != nil ||
-            fullscreenButton != nil ||
-            get(Ax.zoomButtonAttr) != nil ||
-            get(Ax.minimizeButtonAttr) != nil ||
+        return try read(Ax.closeButtonAttr) != nil ||
+            read(Ax.fullscreenButtonAttr) != nil ||
+            read(Ax.zoomButtonAttr) != nil ||
+            read(Ax.minimizeButtonAttr) != nil ||
 
-            get(Ax.isFocused) == true ||  // 3 different ways to detect if the window is focused
-            get(Ax.isMainAttr) == true ||
-            axApp.get(Ax.focusedWindowAttr)?.windowId == self.containingWindowId() ||
+            read(Ax.isFocused) == true ||  // 3 different ways to detect if the window is focused
+            read(Ax.isMainAttr) == true ||
+            axApp.read(Ax.focusedWindowAttr)?.readWindowId() == readWindowId() ||
 
-            get(Ax.subroleAttr) == kAXStandardWindowSubrole
+            read(Ax.subroleAttr) == kAXStandardWindowSubrole
     }
 
-    private func isWindowHeuristicOld(axApp: AxUiElementMock, _ id: KnownBundleId?) -> Bool { // 0.18.3 hotfix
-        lazy var subrole = get(Ax.subroleAttr)
-        lazy var title = get(Ax.titleAttr) ?? ""
+    private func isWindowHeuristicOld(axApp: AxUiElementMock) throws -> Bool { // 0.18.3 hotfix
+        let subrole = try read(Ax.subroleAttr)
+        if subrole == kAXStandardWindowSubrole { return true }
+        // Native file pickers and floating windows such as the Telegram image viewer can be real windows.
+        // Finder reuses its Quick Look panel across workspaces. Keep that panel a popup.
+        guard subrole == kAXDialogSubrole || subrole == kAXFloatingWindowSubrole else { return false }
 
         // Try to filter out incredibly weird popup like AXWindows without any buttons.
         // E.g.
         // - Sonoma (macOS 14) keyboard layout switch
         // - IntelliJ context menu (right mouse click)
         // - Telegram context menu (right mouse click)
-        if get(Ax.closeButtonAttr) == nil &&
-            get(Ax.fullscreenButtonAttr) == nil &&
-            get(Ax.zoomButtonAttr) == nil &&
-            get(Ax.minimizeButtonAttr) == nil &&
-
-            get(Ax.isFocused) == false &&  // Three different ways to detect if the window is not focused
-            get(Ax.isMainAttr) == false &&
-            axApp.get(Ax.focusedWindowAttr)?.windowId != containingWindowId() &&
-
-            subrole != kAXStandardWindowSubrole &&
-            // Share window purple "pill" indicator has "Window" title https://github.com/nikitabobko/AeroSpace/issues/1101
-            (title.isEmpty || title == "Window") // Maybe it doesn't work in non-English locale
+        if try read(Ax.closeButtonAttr) != nil ||
+            read(Ax.fullscreenButtonAttr) != nil ||
+            read(Ax.zoomButtonAttr) != nil ||
+            read(Ax.minimizeButtonAttr) != nil ||
+            read(Ax.isFocused) != false ||
+            read(Ax.isMainAttr) != false ||
+            axApp.read(Ax.focusedWindowAttr)?.readWindowId() == readWindowId()
         {
-            return false
+            return true
         }
-        return subrole == kAXStandardWindowSubrole ||
-            subrole == kAXDialogSubrole || // macOS native file picker ("Open..." menu) (kAXDialogSubrole value)
-            subrole == kAXFloatingWindowSubrole || // telegram image viewer
-            id == .finder && subrole == "Quick Look" // Finder preview (hit space) is a floating window
+        // Share window purple "pill" indicator has "Window" title https://github.com/nikitabobko/AeroSpace/issues/1101
+        let title = try read(Ax.titleAttr) ?? ""
+        return !title.isEmpty && title != "Window"
     }
 
-    /// nil if the kind depends on the window's level and the level is unknown: the window server tells the levels of the
+    /// nil on an AX timeout or if the kind depends on an unknown level. The window server tells the levels of the
     /// on-screen windows only. A window that is minimized, of a hidden app or on another Space has none. Guessing would
     /// demote a picture-in-picture window to a window or a dialog, or make a window a popup (RB-85)
     func getWindowType(
@@ -199,9 +209,9 @@ nonisolated extension AxUiElementMock {
         _ windowLevel: MacOsWindowLevel?,
     ) -> AxUiElementWindowType? {
         if windowLevel == nil && kindNeedsWindowLevel(id) { return nil }
-        return .new(
+        return try? AxUiElementWindowType.new(
             isWindow: isWindowHeuristic(axApp: axApp, id, activationPolicy, windowLevel),
-            isDialog: { isDialogHeuristic(id) },
+            isDialog: { try isDialogHeuristic(id) },
         )
     }
 }
@@ -212,7 +222,7 @@ nonisolated func kindNeedsWindowLevel(_ id: KnownBundleId?) -> Bool { usesWindow
 /// Slowly roll out windowLevel for applications for which we have the appropriate dumps
 nonisolated private func usesWindowLevel(_ id: KnownBundleId?) -> Bool {
     switch id {
-        case ._1password, .slack, .chrome, .braveBrowser, .screenstudio, .cleanshotx, .iterm2, .outlook, .codex, .wisprFlow: true
+        case ._1password, .slack, .chrome, .braveBrowser, .screenstudio, .cleanshotx, .iterm2, .outlook, .codex, .wisprFlow, .finder: true
         case let id?: id.isFirefox
         case nil: false
     }

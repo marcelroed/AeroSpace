@@ -111,7 +111,10 @@ struct LayoutCommand: nonisolated Command {
             case .tiling:
                 guard case .floatingWindow(let window, let workspace) = subject else { return } // Already tiling
                 world.platform.rememberFloatingSize(window.windowId) // Before the layout's frame of the window
-                window.relayoutWindow(on: workspace, as: .window)
+                // Choose the slot while the focused float is still in the tree. Removing it first would look
+                // like closing a dialog and insert it after the previously focused tile.
+                let slot = workspace.newTilingWindowSlot()
+                window.move(to: slot.parent, at: slot.index)
             case .floating:
                 guard let window = target.windowOrNil else { throw CmdFail(noWindowIsFocused) }
                 let workspace = target.workspace
@@ -321,11 +324,14 @@ struct BalanceSizesCommand: nonisolated Command {
 }
 
 private func balance(_ parent: TilingContainer) {
+    // A resize in the same command sequence uses these weights before the next layout pass.
+    // Preserve the total along each axis so an absolute resize still works in points.
+    let equalWeight: CGFloat? = switch parent.layout {
+        case .tiles: parent.children.sum { $0.getWeight(parent.orientation) }.div(parent.children.count)
+        case .accordion: nil
+    }
     for child in parent.children {
-        switch parent.layout {
-            case .tiles: child.setWeight(parent.orientation, 1)
-            case .accordion: break
-        }
+        if let equalWeight { child.setWeight(parent.orientation, equalWeight) }
         if let child = child as? TilingContainer {
             balance(child)
         }

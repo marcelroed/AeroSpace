@@ -247,21 +247,21 @@ struct AxAppTest {
         let moves = SpaceMoveBatch(jobs: 2, deadline: .now() + .seconds(10)) { operations.append($0) }
         let (shown, parking) = (SpaceId(raw: 1), SpaceId(raw: 2))
 
-        moves.move(SpaceMove(windowId: 10, space: parking, parks: true, isCurrent: { true }))
+        moves.move(SpaceMove(windowId: 10, pid: 7, space: parking, parks: true, isCurrent: { true }))
         moves.ready()
         expectEqual(operations.items, [])
-        moves.move(SpaceMove(windowId: 20, space: shown, parks: false, isCurrent: { true }))
-        moves.move(SpaceMove(windowId: 21, space: shown, parks: false, isCurrent: { false })) // A newer write of the window was posted
-        moves.move(SpaceMove(windowId: 22, space: shown, parks: false, isCurrent: { true }))
+        moves.move(SpaceMove(windowId: 20, pid: 7, space: shown, parks: false, isCurrent: { true }))
+        moves.move(SpaceMove(windowId: 21, pid: 7, space: shown, parks: false, isCurrent: { false })) // A newer write of the window was posted
+        moves.move(SpaceMove(windowId: 22, pid: 7, space: shown, parks: false, isCurrent: { true }))
         moves.ready()
 
         expectEqual(operations.items, [
-            SpaceMoveBatch.Operation(windowIds: [20, 22], space: shown, parks: false),
-            SpaceMoveBatch.Operation(windowIds: [10], space: parking, parks: true),
+            SpaceMoveBatch.Operation(windows: [20: 7, 22: 7], space: shown, parks: false),
+            SpaceMoveBatch.Operation(windows: [10: 7], space: parking, parks: true),
         ])
         moves.waitUntilSent() // At once
-        moves.move(SpaceMove(windowId: 30, space: parking, parks: true, isCurrent: { true })) // Late: it goes at once
-        expectEqual(operations.items.last, SpaceMoveBatch.Operation(windowIds: [30], space: parking, parks: true))
+        moves.move(SpaceMove(windowId: 30, pid: 7, space: parking, parks: true, isCurrent: { true })) // Late: it goes at once
+        expectEqual(operations.items.last, SpaceMoveBatch.Operation(windows: [30: 7], space: parking, parks: true))
     }
 
     /// Dispatch completes before the window server changes the window's desktop.
@@ -273,7 +273,7 @@ struct AxAppTest {
         let parking = SpaceId(raw: 2)
         let sent = Log<SpaceMoveBatch.Operation>()
         let batch = SpaceMoveBatch(jobs: 1, deadline: .now() + .seconds(10)) { sent.append($0) }
-        let move = try #require(placements.beginSpaceMove(10, to: shown, parks: false))
+        let move = try #require(placements.beginSpaceMove(10, pid: 7, to: shown, parks: false))
         batch.move(move)
         batch.ready()
         var polls = 0
@@ -281,10 +281,10 @@ struct AxAppTest {
             polls += 1
             return polls == 1 ? parking : shown
         }
-        expectEqual(sent.items, [SpaceMoveBatch.Operation(windowIds: [10], space: shown, parks: false)])
+        expectEqual(sent.items, [SpaceMoveBatch.Operation(windows: [10: 7], space: shown, parks: false)])
         expectEqual(polls, 2)
 
-        let next = try #require(placements.beginSpaceMove(10, to: parking, parks: true))
+        let next = try #require(placements.beginSpaceMove(10, pid: 7, to: parking, parks: true))
         batch.waitForArrival([move]) { _ in
             Issue.record("A superseded move should never poll the window server")
             return shown
@@ -303,7 +303,7 @@ struct AxAppTest {
         let sent = Log<SpaceMoveBatch.Operation>()
         let batch = SpaceMoveBatch(jobs: 1, deadline: .now() + .seconds(10)) { sent.append($0) }
         let generation = placements.beginAxWrite(10)
-        batch.move(SpaceMove(windowId: 10, space: SpaceId(raw: 2), parks: true) { placements.isCurrent(10, generation) })
+        batch.move(SpaceMove(windowId: 10, pid: 7, space: SpaceId(raw: 2), parks: true) { placements.isCurrent(10, generation) })
         placements.endAxWrite(10, generation)
         #expect(placements.isCurrent(10, generation))
         _ = placements.beginAxWrite(10)
@@ -317,17 +317,17 @@ struct AxAppTest {
         let operations = Log<SpaceMoveBatch.Operation>()
         let start: DispatchTime = .now()
         let moves = SpaceMoveBatch(jobs: 2, deadline: start + .milliseconds(100)) { operations.append($0) }
-        moves.move(SpaceMove(windowId: 10, space: SpaceId(raw: 2), parks: true, isCurrent: { true }))
+        moves.move(SpaceMove(windowId: 10, pid: 7, space: SpaceId(raw: 2), parks: true, isCurrent: { true }))
         moves.ready() // The other job never is
 
         moves.waitUntilSent()
         let waited = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
         #expect(waited >= 100_000_000 && waited < 5_000_000_000, "waited \(waited) ns")
-        expectEqual(operations.items, [SpaceMoveBatch.Operation(windowIds: [10], space: SpaceId(raw: 2), parks: true)])
+        expectEqual(operations.items, [SpaceMoveBatch.Operation(windows: [10: 7], space: SpaceId(raw: 2), parks: true)])
 
         // Without a waiter, the deadline sends them too
         let unwaited = SpaceMoveBatch(jobs: 1, deadline: .now() + .milliseconds(50)) { operations.append($0) }
-        unwaited.move(SpaceMove(windowId: 11, space: SpaceId(raw: 2), parks: true, isCurrent: { true }))
+        unwaited.move(SpaceMove(windowId: 11, pid: 7, space: SpaceId(raw: 2), parks: true, isCurrent: { true }))
         try await waitUntil { operations.items.count == 2 }
     }
 
@@ -414,16 +414,16 @@ struct AxAppTest {
         let placements = WindowPlacements()
         placements[1] = PlacementState(lastFloatingSize: nil)
         let space = SpaceId(raw: 2)
-        let fast = try #require(placements.beginSpaceMove(1, to: space, parks: true))
+        let fast = try #require(placements.beginSpaceMove(1, pid: 7, to: space, parks: true))
         let ax1 = placements.beginAxWrite(1)
         let ax2 = placements.beginAxWrite(1)
         #expect(!fast.isCurrent())
         placements.endAxWrite(1, ax1)
-        #expect(placements.beginSpaceMove(1, to: space, parks: true) == nil)
+        #expect(placements.beginSpaceMove(1, pid: 7, to: space, parks: true) == nil)
         expectEqual(placements.plan(for: .leave(1), trustsLastSeen: true, spaces: .none), .accessibility)
         placements.endAxWrite(1, ax2)
         expectEqual(placements.plan(for: .leave(1), trustsLastSeen: true, spaces: .none), .noop)
-        #expect(placements.beginSpaceMove(1, to: space, parks: true) != nil)
+        #expect(placements.beginSpaceMove(1, pid: 7, to: space, parks: true) != nil)
     }
 
     @Test

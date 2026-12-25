@@ -42,8 +42,12 @@ struct MenuBarStyleButton: View {
             viewModel.menuBarStyle = style
         } label: {
             Toggle(isOn: .constant(viewModel.menuBarStyle == style)) {
-                MenuBarLabel(viewModel: viewModel, style: style, color: color)
-                Text(" -  " + style.title)
+                Label {
+                    Text(style.title)
+                } icon: {
+                    MenuBarLabel(viewModel: viewModel, style: style, color: color)
+                }
+                .labelStyle(.titleAndIcon)
             }
         }
     }
