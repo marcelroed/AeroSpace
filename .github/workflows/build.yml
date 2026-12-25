@@ -25,7 +25,7 @@ jobs:
         # Xcode versions:
         # - https://en.wikipedia.org/wiki/Xcode
         # - https://xcodereleases.com/?scope=release
-        # AeroSpace requires macOS 27, so only the macOS 27 runner can run the tests
+        # AeroSpace requires macOS 27.3, so only a macOS 27.3 runner can run the tests
         os: [xcode-27]
     name: build-debug
     runs-on: ${{ matrix.os }}

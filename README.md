@@ -138,8 +138,8 @@ A notes on how to setup the project, build it, how to run the tests, etc. can be
 
 ## macOS compatibility
 
-* AeroSpace binary runs on: macOS 27+
-* AeroSpace build from sources is supported on: macOS 27+ (Requires: Swift 6.4, Xcode 27+)
+* AeroSpace binary runs on: macOS 27.3+
+* AeroSpace build from sources is supported on: macOS 27.3+ (Requires: Swift 6.4, Xcode 27.3+)
 
 ## Sponsorship
 

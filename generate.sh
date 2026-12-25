@@ -16,7 +16,7 @@ while test $# -gt 0; do
     esac
 done
 
-export XCODEGEN_SWIFT_LANGUAGE_VERSION=6.2
+export XCODEGEN_SWIFT_LANGUAGE_VERSION=6.4
 # All generated files are written with write-if-changed, which keeps the mtime of unchanged files, so `swift build` can stay a no-op
 sed "1s|.*|// swift-tools-version: ${XCODEGEN_SWIFT_LANGUAGE_VERSION}|" Package.swift | write-if-changed Package.swift
 

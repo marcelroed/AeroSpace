@@ -1,4 +1,4 @@
-// swift-tools-version: 6.2
+// swift-tools-version: 6.4
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
 import PackageDescription
@@ -17,7 +17,7 @@ let mainActorSwiftSettings: [SwiftSetting] = swiftSettings + [.defaultIsolation(
 let package = Package(
     name: "AeroSpacePackage",
     // Also the deployment target of the CLI. The app's is in xcode/project.yml
-    platforms: [.macOS("27.0")], // `.v27` needs swift-tools-version 6.4
+    platforms: [.macOS("27.3")],
     // Products define the executables and libraries a package produces, making them visible to other packages.
     products: [
         .executable(name: "aerospace", targets: ["Cli"]),

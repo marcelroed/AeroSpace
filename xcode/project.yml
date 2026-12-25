@@ -27,7 +27,7 @@ targets:
   AeroSpace:
     type: application
     platform: macOS
-    deploymentTarget: "27.0"
+    deploymentTarget: "27.3"
     sources:
       - "../Sources/AeroSpaceApp"
       - "../resources"
