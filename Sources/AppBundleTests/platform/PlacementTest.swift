@@ -438,12 +438,11 @@ struct PlacementTest {
         expectEqual(fake.windows[1]?.space, firstDesktop)
     }
 
-    /// A window that shows on every Space, a macOS fullscreen window (it has its own Space) and a hidden app's window park
-    /// in the corner
+    /// A window that shows on every Space and a hidden app's window park in the corner
     @Test
     func someWindowsParkInTheCornerEvenWithTheParkingDesktop() {
-        _ = setUpParkingOnSpace("h_tiles(1) floating(2) macos_fullscreen(3) macos_hidden(4)", workspace: "a")
-        for id: WindowId in [1, 2, 3, 4] {
+        _ = setUpParkingOnSpace("h_tiles(1) floating(2) macos_hidden(3)", workspace: "a")
+        for id: WindowId in [1, 2, 3] {
             testWindow(id).rect = rect(100, 100, 400, 300)
         }
         fake.windows[2]?.space = nil // On every Space
@@ -451,11 +450,66 @@ struct PlacementTest {
         fake.apply(placements())
 
         expectEqual(fake.windows[1]?.space, secondDesktop)
-        for id: WindowId in [2, 3, 4] {
+        for id: WindowId in [2, 3] {
             expectEqual(testWindow(id).rect?.topLeftCorner, CGPoint(x: 1919, y: 1079))
         }
         expectEqual(fake.windows[3]?.space, firstDesktop)
-        expectEqual(fake.windows[4]?.space, firstDesktop)
+    }
+
+    /// macOS moves the windows of an app only all together. An app with a window on a visible workspace keeps its other
+    /// windows on the shown desktop, in the corner, and the other apps still park on the parking desktop
+    @Test
+    func anAppWithAShownWindowParksItsOtherWindowsInTheCorner() {
+        let workspace = setUpParkingOnSpace("h_tiles(1)", workspace: "a")
+        setUpTree("h_tiles(2)", workspace: "b") // Shown
+        addWindow(3, of: otherApp, to: workspace)
+        testWindow(1).rect = rect(100, 100, 400, 300)
+
+        fake.apply(placements())
+
+        expectEqual(testWindow(1).rect?.topLeftCorner, CGPoint(x: 1919, y: 1079))
+        expectEqual([1, 2, 3].map { fake.windows[$0]?.space }, [firstDesktop, firstDesktop, secondDesktop])
+    }
+
+    /// The app's windows were all parked on the parking desktop, and one shows now: the other one is written to the corner
+    /// before it comes back along with the app. Once none shows, both park on the parking desktop again
+    @Test
+    func aParkedAppWhoseOneWindowShowsComesBackWithTheOtherOneInTheCorner() {
+        _ = setUpParkingOnSpace("h_tiles(1)", workspace: "a")
+        let other = setUpTree("h_tiles(2)", workspace: "c")
+        for id: WindowId in [1, 2] { testWindow(id).rect = rect(100, 100, 400, 300) }
+        fake.apply(placements())
+        expectEqual([1, 2].map { fake.windows[$0]?.space }, [secondDesktop, secondDesktop])
+
+        #expect(other.focusWorkspace())
+        fake.resetCalls()
+        fake.apply(placements())
+        expectEqual([1, 2].map { fake.windows[$0]?.space }, [firstDesktop, firstDesktop])
+        expectEqual(testWindow(1).rect?.topLeftCorner, CGPoint(x: 1919, y: 1079))
+        let callsOf1 = fake.calls.filter { call in
+            switch call {
+                case .frame(1, _, _), .moveToSpace(1, _): true
+                default: false
+            }
+        }
+        expectEqual(callsOf1.map(\.kind), [.frame, .moveToSpace])
+
+        #expect(Workspace.get(byName: "b").focusWorkspace())
+        fake.apply(placements())
+        expectEqual([1, 2].map { fake.windows[$0]?.space }, [secondDesktop, secondDesktop])
+    }
+
+    /// A macOS fullscreen window has its own Space, and a picture in picture window shows on every workspace: parking their
+    /// app would take them along
+    @Test(arguments: ["h_tiles(1) macos_fullscreen(2)", "h_tiles(1) macos_popup(2)"])
+    func anAppWithAWindowThatCantParkStays(_ tree: String) {
+        _ = setUpParkingOnSpace(tree, workspace: "a")
+        for id: WindowId in [1, 2] { testWindow(id).rect = rect(100, 100, 400, 300) }
+
+        fake.apply(placements())
+
+        expectEqual(testWindow(1).rect?.topLeftCorner, CGPoint(x: 1919, y: 1079))
+        expectEqual([1, 2].map { fake.windows[$0]?.space }, [firstDesktop, firstDesktop])
     }
 
     /// Without a parking desktop (e.g. a fullscreen app's Space is active, or the user removed the second desktop), the
@@ -496,7 +550,7 @@ struct PlacementTest {
     @Test
     func theWindowsFollowTheActiveDesktop() {
         _ = setUpParkingOnSpace("h_tiles(1)", workspace: "a")
-        _ = setUpTree("h_tiles(2)", workspace: "b") // Shown
+        addWindow(2, of: otherApp, to: setUpTree("h_tiles()", workspace: "b")) // Shown
         testWindow(1).rect = rect(100, 100, 400, 300)
         fake.apply(placements())
         expectEqual(fake.windows[1]?.space, secondDesktop)
@@ -648,6 +702,14 @@ private func setUpParkingOnSpace(_ spec: String, workspace: String) -> Workspace
     (fake.shownSpace, fake.parkingSpace) = (firstDesktop, secondDesktop)
     #expect(Workspace.get(byName: "b").focusWorkspace())
     return result
+}
+
+private let otherApp = AppInfo(pid: 1, bundleId: "test.other", name: "Other", execPath: nil, bundlePath: nil)
+
+@MainActor
+private func addWindow(_ id: WindowId, of app: AppInfo, to workspace: Workspace) {
+    fake.windows[id] = FakeWindow(app: app, rect: rect(100, 100, 400, 300), title: id.description)
+    _ = Window(id: id, app, parent: workspace.rootTilingContainerCreatingIfNeeded(), weight: 1, index: nil)
 }
 
 /// The windows of the frame writes, in order

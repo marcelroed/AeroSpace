@@ -66,8 +66,8 @@ nonisolated struct ParkTarget: Equatable, Sendable {
     /// parent's, puts it back there
     let followsParent: Bool
     /// The window moves as is to the batch's parking desktop
-    /// (``BatchSpaces/parking``), where macOS doesn't draw it. It parks in the corner if there's none, or if it can't move
-    /// there (e.g. it shows on every Space)
+    /// (``BatchSpaces/parking``), where macOS doesn't draw it, along with every other window of its app. It parks in the
+    /// corner if there's none, or if it can't move there (e.g. it shows on every Space)
     var onMacosSpace: Bool = false
 }
 

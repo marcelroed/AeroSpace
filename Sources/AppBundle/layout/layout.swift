@@ -6,7 +6,7 @@ import Common
 /// ``popupPlacements(_:_:)``). While AeroSpace is disabled, every workspace's placements: every window unparks. A floating
 /// child window parks before its parent and unparks after it (see ``floatingChildDepths(_:_:)``). The shown placements go
 /// the most recently used window first (``mostRecentFirst()``). The tiles, the floating windows and their popups park on
-/// the parking desktop (``ParkTarget/onMacosSpace``)
+/// the parking desktop (``ParkTarget/onMacosSpace``), unless their app stays (``appsThatStayOnTheShownDesktop(_:_:)``)
 func placements() -> [Placement] {
     // No screens (e.g., the screens disappeared in the middle of the refresh session): wait for them. Don't hide windows in
     // the corners of a monitor that doesn't exist. AeroSpace can't be disabled while there are no screens (EnableCommand),
@@ -18,7 +18,8 @@ func placements() -> [Placement] {
     let ids = (popups + floating).map(\.windowId)
     let parents = ids.isEmpty ? [:] : world.platform.windowServerParents(ids)
     let childDepths = floatingChildDepths(floating, parents)
-    let popupPlacements = popupPlacements(popups, parents)
+    let stayingApps = appsThatStayOnTheShownDesktop(popups, parents)
+    let popupPlacements = popupPlacements(popups, parents, stayingApps)
     var shown: [Placement] = []
     var parks: [Placement] = []
     if !world.isEnabled {
@@ -35,7 +36,8 @@ func placements() -> [Placement] {
             let corner = monitors.hideCorner(of: monitor)
             for window in workspace.allLeafWindowsRecursive {
                 let isZoom = window.app.knownBundleId == .zoom
-                let onMacosSpace = window.workspacePlacement?.placement.movesToParkingSpace == true
+                let onMacosSpace = window.workspacePlacement?.placement.movesToParkingSpace == true &&
+                    !stayingApps.contains(window.app.pid)
                 let target = ParkTarget(
                     corner: corner, monitor: monitor, monitors: monitors.all, isFloating: window.isFloating, isZoom: isZoom,
                     followsParent: childDepths[window.windowId] != nil, onMacosSpace: onMacosSpace,
@@ -104,13 +106,34 @@ extension [Placement] {
     }
 }
 
+/// macOS moves the windows of an app to another desktop only all together (see ``MacosSpaces``). So an app with a window that
+/// can't leave the shown desktop keeps all of its windows there, and those of the invisible workspaces park in the corner:
+/// a window of a visible workspace, a macOS fullscreen window (it has its own Space), and a popup that belongs to no
+/// workspace (e.g. a picture in picture window) or shows on every one (1Password's mini window)
+private func appsThatStayOnTheShownDesktop(_ popups: [Window], _ parents: [WindowId: WindowId]) -> Set<pid_t> {
+    var result: Set<pid_t> = []
+    for workspace in Workspace.all {
+        for window in workspace.allLeafWindowsRecursive {
+            let isMacosFullscreen = if case .macosFullscreen = window.workspacePlacement?.placement { true } else { false }
+            if workspace.isVisible || isMacosFullscreen { result.insert(window.app.pid) }
+        }
+    }
+    for popup in popups {
+        let workspace = windowServerOwner(of: popup.windowId, parents)?.workspacePlacement?.workspace
+        if workspace?.isVisible != false || popup.app.knownBundleId == ._1password { result.insert(popup.app.pid) }
+    }
+    return result
+}
+
 /// The popups follow the workspace of their window server parent (an AppKit child window, a sheet, a Chromium bubble): a
 /// popup of a window of an invisible workspace parks, see ``ParkTarget/followsParent``, and it unparks when the workspace
 /// shows. The unparks come first: the parents' unparks take the popups along. The parks come last: a child window that
 /// its parent's park took off-screen stays there. A popup whose parent is a popup follows that one's parent. A popup
 /// without such a parent (e.g. a picture in picture window, a menu bar app's popover), a popup of a hidden app's window
 /// (macOS hides them) and 1Password's popups (its mini window shows on every workspace) stay where they are
-private func popupPlacements(_ popups: [Window], _ parents: [WindowId: WindowId]) -> (unparks: [Placement], parks: [Placement]) {
+private func popupPlacements(
+    _ popups: [Window], _ parents: [WindowId: WindowId], _ stayingApps: Set<pid_t>,
+) -> (unparks: [Placement], parks: [Placement]) {
     let monitors = world.monitors
     var unparks: [Placement] = []
     var parks: [Placement] = []
@@ -123,7 +146,7 @@ private func popupPlacements(_ popups: [Window], _ parents: [WindowId: WindowId]
             let monitor = workspace.workspaceMonitor
             let target = ParkTarget(
                 corner: monitors.hideCorner(of: monitor), monitor: monitor, monitors: monitors.all, isFloating: false, isZoom: false,
-                followsParent: true, onMacosSpace: placement.movesToParkingSpace,
+                followsParent: true, onMacosSpace: placement.movesToParkingSpace && !stayingApps.contains(popup.app.pid),
             )
             parks.append(.park(popup.windowId, target))
         }

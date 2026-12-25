@@ -640,7 +640,7 @@ private struct PlacementBatch {
                     }
                     return
                 }
-                if let move = ax.placements.beginSpaceMove(id, to: target, parks: parks) {
+                if let move = ax.placements.beginSpaceMove(id, pid: ax.pid, to: target, parks: parks) {
                     directMoves.append(move)
                     if !parks { apps[ax.pid, default: AppPlacements(ax: ax)].broughtBack.append(move) }
                     if rememberSize { ax.post { $0.rememberFloatingSize(id) } }
@@ -696,7 +696,7 @@ private struct AppPlacements {
 
     mutating func enqueue(_ placement: Placement, spaces: BatchSpaces) {
         if let park = placement.parkTarget {
-            if park.onMacosSpace && spaces.parking != nil {
+            if park.onMacosSpace && spaces.parking != nil || spaces.onParkingSpace.contains(placement.windowId) {
                 spaceParks.append(placement)
             } else {
                 corners.append(placement)

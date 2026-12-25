@@ -302,7 +302,7 @@ actor AxApp {
             guard let registered = windows[windowId], var state = self.placements[windowId] else { continue }
             let isCurrent = { @Sendable [self] in self.placements.isCurrent(windowId, generation) }
             let window = AxPlacementWindow(
-                windowId: windowId, ax: registered.ax, animations: animations, moves: moves, isCurrentNow: isCurrent,
+                windowId: windowId, pid: pid, ax: registered.ax, animations: animations, moves: moves, isCurrentNow: isCurrent,
             )
             // A tile whose park wrote its corner's x. That x, not a window server call: one here would delay the write
             // (p99 4 ms, up to 36 ms during a switch)
@@ -313,7 +313,7 @@ actor AxApp {
                 unparkedTiles.append(UnparkedTile(windowId: windowId, cornerX: cornerX, isCurrent: isCurrent))
             }
             if let space = window.didMoveBackTo {
-                broughtBack.append(SpaceMove(windowId: windowId, space: space, isCurrent: isCurrent))
+                broughtBack.append(SpaceMove(windowId: windowId, pid: pid, space: space, isCurrent: isCurrent))
             }
         }
         moves?.ready()
@@ -340,7 +340,7 @@ actor AxApp {
         guard let ax = windows[windowId]?.ax, let state = placements[windowId] else { return }
         let animations = AnimationsOff(element)
         defer { animations.restore() }
-        let window = AxPlacementWindow(windowId: windowId, ax: ax, animations: animations) { @Sendable in !isTerminatingNow() }
+        let window = AxPlacementWindow(windowId: windowId, pid: pid, ax: ax, animations: animations) { @Sendable in !isTerminatingNow() }
         state.restoreFloatingSize(to: window)
     }
 
@@ -350,7 +350,7 @@ actor AxApp {
         let lastFloatingSize = placements[windowId]?.lastFloatingSize
         let animations = AnimationsOff(element)
         defer { animations.restore() }
-        let window = AxPlacementWindow(windowId: windowId, ax: registered.ax, animations: animations) { @Sendable in true }
+        let window = AxPlacementWindow(windowId: windowId, pid: pid, ax: registered.ax, animations: animations) { @Sendable in true }
         let frame = monitors.restoreFrame(windowRect: window.rect(), lastFloatingSize)
         window.setFrame(topLeft: frame.topLeft, size: frame.size)
     }
@@ -480,14 +480,14 @@ nonisolated final class WindowPlacements: Sendable {
     }
 
     /// Recheck eligibility after the window server lookup. Main is the sole poster of writes.
-    func beginSpaceMove(_ id: UInt32, to space: SpaceId, parks: Bool) -> SpaceMove? {
+    func beginSpaceMove(_ id: UInt32, pid: pid_t, to space: SpaceId, parks: Bool) -> SpaceMove? {
         let generation: UInt64? = state.withLock { state in
             guard let entry = state.windows[id], entry.placement != nil, !entry.axPending else { return nil }
             state.windows[id]?.placement?.recordSpaceMove(to: space)
             return state.begin(id, axPending: false)
         }
         guard let generation else { return nil }
-        return SpaceMove(windowId: id, space: space, parks: parks) { [weak self] in self?.isCurrent(id, generation) == true }
+        return SpaceMove(windowId: id, pid: pid, space: space, parks: parks) { [weak self] in self?.isCurrent(id, generation) == true }
     }
 }
 
@@ -507,8 +507,10 @@ nonisolated enum PlacementJob: Sendable {
     /// fast-path moves of the same app in `extraBroughtBack`) before the native focus
     case shown(ShownJobs, focus: (@Sendable (isolated AxApp) -> Void)?, moves: SpaceMoveBatch?, extraBroughtBack: [SpaceMove] = [])
     /// The parks on the parking desktop (``ParkTarget/onMacosSpace``), before the app's shown job. They make no AX write:
-    /// their moves go with the batch's other moves, once the shown jobs wrote. So they don't wait, unless a window parks
-    /// in a corner because it can't move (it shows on every Space): that write goes at once
+    /// their moves go with the batch's other moves, once the shown jobs wrote. So they don't wait. Two kinds of windows park
+    /// in a corner here, and their write goes at once: a window that can't move (it shows on every Space), and one that is
+    /// on the parking desktop while another window of its app shows. That one comes back along with the app, so it has to
+    /// be in the corner by then
     case spaceParks(SpaceMoveBatch)
     /// The other parks, which wait for the shown jobs
     case parks(waitingFor: ShownJobs)
@@ -640,6 +642,7 @@ nonisolated private func windowServerX(_ windowId: UInt32) -> CGFloat? {
 /// A window of the app for ``PlacementState``, on the app's thread
 nonisolated private final class AxPlacementWindow: PlacementWindow {
     let windowId: UInt32
+    let pid: pid_t
     let ax: AXUIElement
     let animations: AnimationsOff
     /// The batch's moves, which this window's move joins. nil: it moves at once
@@ -653,12 +656,14 @@ nonisolated private final class AxPlacementWindow: PlacementWindow {
 
     init(
         windowId: UInt32,
+        pid: pid_t,
         ax: AXUIElement,
         animations: AnimationsOff,
         moves: SpaceMoveBatch? = nil,
         isCurrentNow: @escaping @Sendable () -> Bool,
     ) {
         self.windowId = windowId
+        self.pid = pid
         self.ax = ax
         self.animations = animations
         self.moves = moves
@@ -688,9 +693,9 @@ nonisolated private final class AxPlacementWindow: PlacementWindow {
         // A window that shows on every Space (or that is gone) has no one Space: it can't move
         guard isCurrent(), spaces.space(of: windowId) != nil else { return false }
         if let moves {
-            moves.move(SpaceMove(windowId: windowId, space: space, parks: parks, isCurrent: isCurrentNow))
+            moves.move(SpaceMove(windowId: windowId, pid: pid, space: space, parks: parks, isCurrent: isCurrentNow))
         } else {
-            spaces.move([windowId], to: space, parks: parks)
+            spaces.move([windowId: pid], to: space, parks: parks)
         }
         if !parks { didMoveBackTo = space }
         return true

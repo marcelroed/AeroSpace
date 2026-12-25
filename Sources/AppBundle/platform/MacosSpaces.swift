@@ -1,6 +1,5 @@
 import AppKit
 import Common
-import MachO
 import Synchronization
 
 /// A macOS Space: a Mission Control desktop, or a fullscreen app's Space (SkyLight's `id64`)
@@ -38,6 +37,7 @@ nonisolated struct BatchSpaces: Sendable {
 /// A window that was sent to a Space, see ``SpaceMoveBatch/waitForArrival(_:spaceOf:)``
 nonisolated struct SpaceMove: Sendable {
     let windowId: UInt32
+    let pid: pid_t
     let space: SpaceId
     var parks = false
     /// false once a newer write of the window is posted or termination started: nobody waits for this move then
@@ -55,9 +55,9 @@ nonisolated struct SpaceMove: Sendable {
 /// ready. The moves go once every such job is ready, or at the deadline: a slow or hung app holds the other apps' moves
 /// only that long. A move asked for after that goes at once
 nonisolated final class SpaceMoveBatch: Sendable {
-    /// The windows of one window server operation
+    /// The windows of one window server operation, with their app: it moves every window of the apps
     struct Operation: Equatable, Sendable {
-        let windowIds: [UInt32]
+        let windows: [UInt32: pid_t]
         let space: SpaceId
         let parks: Bool
     }
@@ -99,7 +99,7 @@ nonisolated final class SpaceMoveBatch: Sendable {
             return false
         }
         if isLate && move.isCurrent() {
-            perform(Operation(windowIds: [move.windowId], space: move.space, parks: move.parks))
+            perform(Operation(windows: [move.windowId: move.pid], space: move.space, parks: move.parks))
         }
     }
 
@@ -159,12 +159,12 @@ nonisolated final class SpaceMoveBatch: Sendable {
         var operations: [Operation] = []
         for parks in [false, true] {
             var spaces: [SpaceId] = []
-            var windows: [SpaceId: [UInt32]] = [:]
+            var windows: [SpaceId: [UInt32: pid_t]] = [:]
             for request in requests where request.parks == parks && request.isCurrent() {
                 if windows[request.space] == nil { spaces.append(request.space) }
-                windows[request.space, default: []].append(request.windowId)
+                windows[request.space, default: [:]][request.windowId] = request.pid
             }
-            operations += spaces.map { Operation(windowIds: windows[$0] ?? [], space: $0, parks: parks) }
+            operations += spaces.map { Operation(windows: windows[$0] ?? [:], space: $0, parks: parks) }
         }
         for operation in operations {
             perform(operation)
@@ -174,15 +174,17 @@ nonisolated final class SpaceMoveBatch: Sendable {
 }
 
 /// The macOS Spaces through SkyLight, the private framework under CoreGraphics: the windows of the invisible workspaces
-/// park on the last desktop, where macOS doesn't draw them. It's looked up at runtime, as ``windowServerParents(_:)``: if a macOS update drops a symbol, ``shared`` is nil, and the
-/// windows park in a corner.
+/// park on the last desktop, where macOS doesn't draw them. It's looked up at runtime, as ``windowServerParents(_:)``: if a
+/// macOS update drops a symbol, ``shared`` is nil, and the windows park in a corner.
 ///
-/// Since macOS 14.5, the window server ignores an unprivileged process that moves another app's window to another Space
-/// (`SLSMoveWindowsToManagedSpace`). macOS 26.4 added `SLSBridgedMoveWindowsToManagedSpaceOperation`, which it performs
-/// for any process: yabai 7.1.25 uses it, and it works on macOS 27.3. Its performer isn't exported (a static C++
-/// function), so it's found in SkyLight's symbol table. A move is asynchronous: the window server moves the window ~2 ms
-/// later (~20 ms for the process's first move). A window on another Space isn't composited, its app sees it occluded
-/// (and may stop rendering it), and AX keeps answering about it, but the app's AXWindows no longer lists it.
+/// Since macOS 27.3, WindowManager rejects every move of another app's window ("Rejecting bridged window management
+/// operation" in its log), and the window server ignores the older calls. `SLSProcessAssignToSpace` still works for any
+/// process, but it takes a whole app: it moves every window of the process, the minimized and the ordered out ones too. So
+/// an app parks here only if none of its windows has to stay (see ``placements()``). It doesn't move the windows that show
+/// on every Space (Finder's desktop, status items). The assignment would also open the app's new windows on that Space, so
+/// ``move(_:to:parks:)`` clears it right away, which leaves the windows where they are. A move is asynchronous: the windows
+/// arrive 3-12 ms later. A window on another Space isn't composited, its app sees it occluded (and may stop rendering it),
+/// and AX keeps answering about it, but the app's AXWindows no longer lists it.
 ///
 /// The Dock switches to the desktop of a window that the active app orders front there ("switching to space … for
 /// window … ordered on non-visible space" in its log): a click on the Dock icon of an app whose windows are all parked,
@@ -197,24 +199,19 @@ nonisolated final class SpaceMoveBatch: Sendable {
     private typealias CopyWindowsWithOptionsAndTags = @convention(c) (
         Int32, UInt32, CFArray, UInt32, UnsafeMutablePointer<UInt64>, UnsafeMutablePointer<UInt64>,
     ) -> Unmanaged<CFArray>?
-    /// `-[SLSBridgedMoveWindowsToManagedSpaceOperation initWithWindows:spaceID:]`: consumes `self`, returns retained
-    private typealias InitMoveOperation = @convention(c) (Unmanaged<AnyObject>, Selector, NSArray, UInt64) -> Unmanaged<AnyObject>?
-    /// `SLSPerformAsynchronousBridgedWindowManagementOperation(SLSAsynchronousBridgedWindowManagementOperation *)`. What
-    /// it leaves in the return register is garbage: the window server performs the operation later
-    private typealias PerformOperation = @convention(c) (UnsafeMutableRawPointer) -> Void
+    /// `SLSProcessAssignToSpace(connection, pid, space)`. Space 0 clears the assignment
+    private typealias ProcessAssignToSpace = @convention(c) (Int32, pid_t, UInt64) -> Int32
 
     private let connection: Int32
     private let copyManagedDisplaySpaces: CopyManagedDisplaySpaces
     private let copySpacesForWindows: CopySpacesForWindows
     private let copyWindowsWithOptionsAndTags: CopyWindowsWithOptionsAndTags
-    private let moveOperationClass: AnyClass
-    private let initMoveOperation: InitMoveOperation
-    private let initMoveOperationSelector: Selector
-    private let performOperation: PerformOperation
-    /// The windows that a park moved to another desktop and nothing moved back since: termination moves them back
-    private let parkedWindows: Mutex<Set<UInt32>> = Mutex([])
+    private let processAssignToSpace: ProcessAssignToSpace
+    /// The windows that a park moved to another desktop and nothing moved back since, with their app: termination moves
+    /// them back
+    private let parkedWindows: Mutex<[UInt32: pid_t]> = Mutex([:])
 
-    /// nil if a symbol is missing (e.g. before macOS 26.4). The symbol table is read once, on first use
+    /// nil if a symbol is missing
     static let shared: MacosSpaces? = MacosSpaces()
 
     private init?() {
@@ -223,26 +220,17 @@ nonisolated final class SpaceMoveBatch: Sendable {
         func symbol<T>(_ name: String, _: T.Type) -> T? {
             unsafe dlsym(handle, name).map { unsafe unsafeBitCast($0, to: T.self) }
         }
-        let initSelector = NSSelectorFromString("initWithWindows:spaceID:")
         guard let mainConnectionId = symbol("SLSMainConnectionID", (@convention(c) () -> Int32).self),
               let copyManagedDisplaySpaces = unsafe symbol("SLSCopyManagedDisplaySpaces", CopyManagedDisplaySpaces.self),
               let copySpacesForWindows = unsafe symbol("SLSCopySpacesForWindows", CopySpacesForWindows.self),
               let copyWindowsWithOptionsAndTags = unsafe symbol("SLSCopyWindowsWithOptionsAndTags", CopyWindowsWithOptionsAndTags.self),
-              let moveOperationClass = NSClassFromString("SLSBridgedMoveWindowsToManagedSpaceOperation"),
-              let initImplementation = unsafe class_getMethodImplementation(moveOperationClass, initSelector),
-              let perform = unsafe localSymbol(
-                  "__ZL54SLSPerformAsynchronousBridgedWindowManagementOperationP47SLSAsynchronousBridgedWindowManagementOperation",
-                  inImage: path,
-              )
+              let processAssignToSpace = symbol("SLSProcessAssignToSpace", ProcessAssignToSpace.self)
         else { return nil }
         connection = mainConnectionId()
         unsafe self.copyManagedDisplaySpaces = copyManagedDisplaySpaces
         unsafe self.copySpacesForWindows = copySpacesForWindows
         unsafe self.copyWindowsWithOptionsAndTags = copyWindowsWithOptionsAndTags
-        self.moveOperationClass = moveOperationClass
-        unsafe initMoveOperation = unsafe unsafeBitCast(initImplementation, to: InitMoveOperation.self)
-        initMoveOperationSelector = initSelector
-        unsafe performOperation = unsafe unsafeBitCast(perform, to: PerformOperation.self)
+        self.processAssignToSpace = processAssignToSpace
     }
 
     /// The desktops (~0.13 ms). nil if each display has its own Spaces (`Displays have separate Spaces`) with more than
@@ -284,52 +272,44 @@ nonisolated final class SpaceMoveBatch: Sendable {
         return SpaceId(raw: spaces[0].uint64Value)
     }
 
-    /// Asks the window server to move the windows to the Space. It does ~2 ms later. Any thread. `parks`: the move hides
+    /// Asks the window server to move every window of the apps of `windows` to the Space. Any thread. `parks`: the move hides
     /// the windows, so termination moves them back; otherwise it shows them. Nothing moves in `--read-only` mode
-    func move(_ windowIds: [UInt32], to space: SpaceId, parks: Bool) {
-        if windowIds.isEmpty || serverArgs.isReadOnly { return }
+    func move(_ windows: [UInt32: pid_t], to space: SpaceId, parks: Bool) {
+        if windows.isEmpty || serverArgs.isReadOnly { return }
         parkedWindows.withLock { parked in
-            if parks { parked.formUnion(windowIds) } else { parked.subtract(windowIds) }
+            for (id, pid) in windows { parked[id] = parks ? pid : nil }
         }
-        // alloc + init, with init's ownership: it consumes the instance and returns a retained one
-        guard let instance = class_createInstance(moveOperationClass, 0),
-              let operation = unsafe initMoveOperation(
-                  Unmanaged.passRetained(instance as AnyObject),
-                  initMoveOperationSelector,
-                  windowIds.map { NSNumber(value: $0) } as NSArray,
-                  space.raw,
-              )?.takeRetainedValue()
-        else { return }
-        withExtendedLifetime(operation) {
-            unsafe performOperation(Unmanaged.passUnretained(operation).toOpaque())
+        for pid in Set(windows.values) {
+            _ = processAssignToSpace(connection, pid, space.raw)
+            _ = processAssignToSpace(connection, pid, 0)
         }
     }
 
     /// ``SpaceMoveBatch``'s operation
     static func perform(_ operation: SpaceMoveBatch.Operation) {
-        shared?.move(operation.windowIds, to: operation.space, parks: operation.parks)
+        shared?.move(operation.windows, to: operation.space, parks: operation.parks)
     }
 
     /// Termination: moves the parked windows back to the active desktop (the first one while a fullscreen app's Space is
     /// active), and waits until they are there, at most `timeout`. Any thread: it never waits for the main thread
     func bringBackParkedWindows(timeout: DispatchTimeInterval) {
-        let parked = parkedWindows.withLock { Array($0) }
+        let parked = parkedWindows.withLock(\.self)
         guard !parked.isEmpty, let snapshot = snapshot(), let target = snapshot.shown ?? snapshot.desktops.first else { return }
         move(parked, to: target, parks: false)
-        let moves = parked.map { SpaceMove(windowId: $0, space: target, isCurrent: { true }) }
+        let moves = parked.map { SpaceMove(windowId: $0.key, pid: $0.value, space: target, isCurrent: { true }) }
         SpaceMoveBatch.waitUntilMoved(moves, until: .now() + timeout, spaceOf: space(of:))
     }
 
     /// The window is on the parking desktop, where a park moved it: the window server still has it, so it's alive. AX
     /// doesn't list it there, and the refresh would ask its app otherwise (see ``AxApp/refreshWindows(isLockScreen:_:)``)
     func isParked(_ windowId: UInt32) -> Bool {
-        parkedWindows.withLock { $0.contains(windowId) } && space(of: windowId) != nil
+        parkedWindows.withLock { $0[windowId] != nil } && space(of: windowId) != nil
     }
 
     /// The window isn't on the active desktop, while one of its app's windows `ids` is parked (~0.3 ms; only the lock if
     /// none is). false while a fullscreen app's Space is active
     func isAway(_ windowId: UInt32, amongParked ids: some Sequence<UInt32>) -> Bool {
-        guard parkedWindows.withLock({ !$0.isDisjoint(with: ids) }), let space = space(of: windowId),
+        guard parkedWindows.withLock({ parked in ids.contains { parked[$0] != nil } }), let space = space(of: windowId),
               let shown = snapshot()?.shown
         else { return false }
         return space != shown
@@ -339,7 +319,7 @@ nonisolated final class SpaceMoveBatch: Sendable {
     /// app focused last, as the window server orders each desktop's windows front to back. nil if one of them is on the
     /// active desktop (the app may focus it any moment, e.g. after the user closed its focused window), or if none parked
     func frontParkedWindow(among ids: some Collection<UInt32>) -> UInt32? {
-        let parked = parkedWindows.withLock { $0.intersection(ids) }
+        let parked = parkedWindows.withLock { parked in Set(ids.filter { parked[$0] != nil }) }
         guard !parked.isEmpty, let snapshot = snapshot(), let shown = snapshot.shown,
               !windows(on: shown).contains(where: ids.contains)
         else { return nil }
@@ -365,59 +345,18 @@ func bringBackWindowsOfLastRun() async {
     let ids = Set(spaces.windows(on: parking))
     // Not CGWindowListCreateDescriptionFromArray: it takes an array of raw window ids, which Swift can't make safely
     guard !ids.isEmpty, let infos = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [NSDictionary] else { return }
-    let appWindows: [UInt32] = infos.compactMap { info in
+    let appWindows: [(UInt32, pid_t)] = infos.compactMap { info in
         guard let id = (info[kCGWindowNumber] as? NSNumber)?.uint32Value, ids.contains(id),
               (info[kCGWindowLayer] as? NSNumber)?.intValue == 0,
               let pid = (info[kCGWindowOwnerPID] as? NSNumber)?.int32Value,
               NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular
         else { return nil }
-        return id
+        return (id, pid)
     }
     if appWindows.isEmpty { return }
-    spaces.move(appWindows, to: shown, parks: false)
+    spaces.move(Dictionary(appWindows) { first, _ in first }, to: shown, parks: false)
     let deadline = DispatchTime.now() + .milliseconds(500)
-    while appWindows.contains(where: { spaces.space(of: $0) == parking }) && DispatchTime.now() < deadline {
+    while appWindows.contains(where: { spaces.space(of: $0.0) == parking }) && DispatchTime.now() < deadline {
         try? await Task.sleep(for: .milliseconds(5))
     }
-}
-
-/// The address of a symbol that dlsym doesn't find (a local one, e.g. a static C++ function) in a loaded image, from the
-/// image's symbol table. In the dyld shared cache, the image's `__LINKEDIT` is the cache's, at the same slide
-nonisolated private func localSymbol(_ name: String, inImage path: String) -> UnsafeMutableRawPointer? {
-    for index in 0 ..< _dyld_image_count() {
-        guard let imageName = unsafe _dyld_get_image_name(index), unsafe String(cString: imageName) == path,
-              let header = unsafe _dyld_get_image_header(index)
-        else { continue }
-        let slide = _dyld_get_image_vmaddr_slide(index)
-        var linkedit: segment_command_64? = nil
-        var symtab: symtab_command? = nil
-        var command = unsafe UnsafeRawPointer(header).advanced(by: MemoryLayout<mach_header_64>.size)
-        let commandCount = unsafe header.pointee.ncmds
-        for _ in 0 ..< commandCount {
-            let load = unsafe command.loadUnaligned(as: load_command.self)
-            if load.cmd == UInt32(LC_SEGMENT_64) {
-                let segment = unsafe command.loadUnaligned(as: segment_command_64.self)
-                let name = withUnsafeBytes(of: segment.segname) { unsafe String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-                if name == SEG_LINKEDIT { linkedit = segment }
-            } else if load.cmd == UInt32(LC_SYMTAB) {
-                symtab = unsafe command.loadUnaligned(as: symtab_command.self)
-            }
-            unsafe command = command.advanced(by: Int(load.cmdsize))
-        }
-        guard let linkedit, let symtab else { return nil }
-        let base = Int(linkedit.vmaddr) - Int(linkedit.fileoff) + slide
-        guard let strings = unsafe UnsafeRawPointer(bitPattern: base + Int(symtab.stroff))?.assumingMemoryBound(to: CChar.self),
-              let symbols = unsafe UnsafeRawPointer(bitPattern: base + Int(symtab.symoff))?.assumingMemoryBound(to: nlist_64.self)
-        else { return nil }
-        return name.withCString { target in
-            for symbolIndex in 0 ..< Int(symtab.nsyms) {
-                let symbol = unsafe symbols[symbolIndex]
-                if unsafe strcmp(strings + Int(symbol.n_un.n_strx), target) == 0 {
-                    return unsafe UnsafeMutableRawPointer(bitPattern: Int(symbol.n_value) + slide)
-                }
-            }
-            return nil
-        }
-    }
-    return nil
 }
