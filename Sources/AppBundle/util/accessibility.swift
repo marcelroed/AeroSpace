@@ -17,10 +17,7 @@ func waitForAccessibilityPermission_nonCancellable() async {
         model.axPermissionStatus = .waiting
         if prompt {
             await resetAccessibility()
-            if #available(macOS 27.3, *) {
-                // macOS no longer shows its own prompt.
-                showAccessibilityPermissionPrompt()
-            }
+            showAccessibilityPermissionPrompt()
         }
         if model.axPermissionStatus != .waiting { continue }
         let poll = Task.startUnstructured { try? await Task.sleep(for: .seconds(1)) }
@@ -31,22 +28,10 @@ func waitForAccessibilityPermission_nonCancellable() async {
 }
 
 func axTrustedCheckOptions(prompt: Bool) -> [String: Any] {
-    var options: [String: Any] = [axTrustedCheckOptionPrompt: prompt]
-    // Look up the 27.3 keys at runtime so we can still build with earlier SDKs.
-    if #available(macOS 27.3, *),
-       let bundle = CFBundleGetBundleWithIdentifier("com.apple.ApplicationServices" as CFString)
-    {
-        func constant(_ name: String) -> String? {
-            guard let address = unsafe CFBundleGetDataPointerForName(bundle, name as CFString) else { return nil }
-            return unsafe address.load(as: CFString.self) as String
-        }
-        if let key = constant("kAXTrustedCheckOptionTargetBundleIdentifier"),
-           let value = constant("kAXTrustedCheckTargetAllApplications")
-        {
-            options[key] = value
-        }
-    }
-    return options
+    [
+        axTrustedCheckOptionPrompt: prompt,
+        kAXTrustedCheckOptionTargetBundleIdentifier as String: kAXTrustedCheckTargetAllApplications as String,
+    ]
 }
 
 /// A stale grant can still refer to an old signing certificate. Finish resetting before the user grants access again.

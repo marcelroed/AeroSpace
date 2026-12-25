@@ -193,7 +193,7 @@ func getTextEditorToOpenConfig() -> URL {
     return URL(filePath: "/System/Applications/TextEdit.app")
 }
 
-@available(macOS 27.3, *)
+/// macOS shows no prompt of its own
 func showAccessibilityPermissionPrompt() {
     let alert = NSAlert()
     alert.messageText = "\(aeroSpaceAppName) needs permission to move windows"
